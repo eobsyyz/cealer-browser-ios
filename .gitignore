@@ -1,0 +1,7 @@
+dist/
+ios/CealerBrowserApp/Frameworks/
+ios/CealerBrowserApp/xtool/
+ios/CealerBrowserApp/.build/
+.DS_Store
+*.ipa
+*.sha256

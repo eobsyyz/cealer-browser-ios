@@ -1,0 +1,26 @@
+import SwiftUI
+
+@main
+struct CealerBrowserApp: App {
+    @StateObject private var controller = AppController()
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some Scene {
+        WindowGroup {
+            MainView(controller: controller)
+                .onAppear {
+                    controller.bootstrap()
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    switch phase {
+                    case .active:
+                        controller.handleSceneActive()
+                    case .background:
+                        controller.handleSceneBackground()
+                    default:
+                        break
+                    }
+                }
+        }
+    }
+}

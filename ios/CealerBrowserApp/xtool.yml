@@ -1,0 +1,5 @@
+version: 1
+bundleID: com.cealer.browser
+product: CealerBrowser
+iconPath: Resources/AppIcon.png
+infoPath: Config/App-Info.plist

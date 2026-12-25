@@ -1,0 +1,93 @@
+name: Build & Release iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to stamp into the IPA (e.g. v1.0.0)"
+        type: string
+        required: false
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build unsigned IPA (Sideloadly ready)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Run Go core unit tests
+        run: go test -race ./internal/rules ./internal/update ./internal/cert ./internal/proxy ./internal/mobilebridge ./ios/core
+
+      - name: Install xtool
+        env:
+          XTOOL_VERSION: "1.26.0"
+          XTOOL_SHA256: "19f1a14f029c3df798c9b203779c67cfb87eafe6191ad89fa8d8f2155da28329"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/xtool.app.zip"
+          curl -fsSL "https://github.com/xtool-org/xtool/releases/download/${XTOOL_VERSION}/xtool.app.zip" -o "$archive"
+          echo "${XTOOL_SHA256}  ${archive}" | shasum -a 256 -c -
+          install_dir="${RUNNER_TEMP:-/tmp}/xtool-${XTOOL_VERSION}"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          ditto -xk "$archive" "$install_dir"
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "${install_dir}/xtool.app/Contents/Resources/bin/xtool" "$HOME/.local/bin/xtool"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/xtool" --version
+
+      - name: Make scripts executable
+        run: chmod +x scripts/build_ios_core.sh scripts/package_ipa.sh
+
+      - name: Build and package IPA
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.0.0' }}
+        run: |
+          rm -rf dist
+          ./scripts/package_ipa.sh "$TAG"
+          ls -lh dist/
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cealer-browser-ios-ipa
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            ### Cealer Browser (iPadOS / iOS 17+)
+
+            **无 VPN 权限（No NetworkExtension / No AppGroup），免费 Apple ID 可直接用 Sideloadly / AltStore / SideStore 自签安装！**
+
+            - 支持 iPad mini 8（全方向、Split View / Slide Over、默认桌面版网页）。
+            - 启动自动从 GitHub 拉取最新 [SpaceTimee/Cealing-Host](https://github.com/SpaceTimee/Cealing-Host) 规则（支持 GitLab / jsDelivr 镜像故障转移与热重载）。
+            - 内置规则网站大全，支持自定义规则覆盖 JSON 与排除域名。
+            - 内置本地 CA 锚定校验；同时支持一键导出安装 `.mobileconfig` Root CA 描述文件以完整支持 WebSocket / 子资源 HTTPS。
+            - **Pixiv 说明**：`*pximg.net` 图床仍在 `Cealing-Host` 库中；`*.pixiv.net` 与 `*.fanbox.cc` 因源站拒绝伪造/空 SNI（返回 403/421）已被上游移除，如上游恢复可在 App 内一键同步更新，也可在「设置 → 自定义规则」中自行测试覆盖。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
