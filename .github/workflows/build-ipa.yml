@@ -2,8 +2,6 @@ name: Build & Release iOS IPA
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -14,13 +12,17 @@ on:
         required: false
         default: "v1.0.0"
 
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
 jobs:
   build:
     name: Build unsigned IPA (Sideloadly ready)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - name: Checkout code
