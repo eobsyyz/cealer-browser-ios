@@ -78,6 +78,12 @@ public struct RuleReloadResult: Codable, Equatable, Sendable {
         case ok, error
         case matchDomains = "match_domains"
     }
+
+    public init(ok: Bool, matchDomains: [String]? = nil, error: String? = nil) {
+        self.ok = ok
+        self.matchDomains = matchDomains
+        self.error = error
+    }
 }
 
 public struct RuleSyncResult: Codable, Equatable, Sendable {
