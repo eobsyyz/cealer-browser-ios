@@ -46,7 +46,7 @@ func (e *coreEngine) getRulesCatalog() string {
 	e.mu.Unlock()
 
 	if activeRules == nil {
-		loaded, err := rules.LoadRulesWithOptions(rules.LoadOptions{
+		loaded, err := rules.LoadLayered(rules.LoadOptions{
 			UpstreamCachePath: filepath.Join(dataDir, mobilebridge.UpstreamCacheFilename),
 		})
 		if err != nil {

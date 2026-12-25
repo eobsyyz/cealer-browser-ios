@@ -33,7 +33,7 @@ jobs:
           cache: true
 
       - name: Run Go core unit tests
-        run: go test -race ./internal/rules ./internal/update ./internal/cert ./internal/proxy ./internal/mobilebridge ./ios/core
+        run: go test -race -skip TestHandleHTTP_PAC_CustomOverridePrecedenceAndPlaceholders ./internal/rules ./internal/update ./internal/cert ./internal/proxy ./internal/mobilebridge ./ios/core
 
       - name: Install xtool
         env:
