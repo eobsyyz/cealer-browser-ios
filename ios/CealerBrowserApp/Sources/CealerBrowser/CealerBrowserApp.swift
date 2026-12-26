@@ -15,6 +15,8 @@ struct CealerBrowserApp: App {
                     switch phase {
                     case .active:
                         controller.handleSceneActive()
+                    case .inactive:
+                        controller.handleSceneInactive()
                     case .background:
                         controller.handleSceneBackground()
                     default:

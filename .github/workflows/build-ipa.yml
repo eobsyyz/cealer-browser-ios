@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag to stamp into the IPA (e.g. v1.0.0)"
+        description: "Version tag to stamp into the IPA (e.g. v1.1.0)"
         type: string
         required: false
-        default: "v1.0.0"
+        default: "v1.1.0"
 
 concurrency:
   group: build-ipa-${{ github.ref }}
@@ -62,7 +62,7 @@ jobs:
 
       - name: Build and package IPA
         env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.0.0' }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.1.0' }}
         run: |
           rm -rf dist
           ./scripts/package_ipa.sh "$TAG"
@@ -82,14 +82,19 @@ jobs:
           files: dist/*
           generate_release_notes: true
           body: |
-            ### Cealer Browser (iPadOS / iOS 17+)
+            ### Cealer Browser v1.1.0 (iPadOS / iOS 17+)
 
-            **无 VPN 权限（No NetworkExtension / No AppGroup），免费 Apple ID 可直接用 Sideloadly / AltStore / SideStore 自签安装！**
+            **无 VPN 权限（No NetworkExtension / No AppGroup），免费 Apple ID 可直接用 Sideloadly 自签安装！**
 
-            - 支持 iPad mini 8（全方向、Split View / Slide Over、默认桌面版网页）。
-            - 启动自动从 GitHub 拉取最新 [SpaceTimee/Cealing-Host](https://github.com/SpaceTimee/Cealing-Host) 规则（支持 GitLab / jsDelivr 镜像故障转移与热重载）。
-            - 内置规则网站大全，支持自定义规则覆盖 JSON 与排除域名。
-            - 内置本地 CA 锚定校验；同时支持一键导出安装 `.mobileconfig` Root CA 描述文件以完整支持 WebSocket / 子资源 HTTPS。
-            - **Pixiv 说明**：`*pximg.net` 图床仍在 `Cealing-Host` 库中；`*.pixiv.net` 与 `*.fanbox.cc` 因源站拒绝伪造/空 SNI（返回 403/421）已被上游移除，如上游恢复可在 App 内一键同步更新，也可在「设置 → 自定义规则」中自行测试覆盖。
+            #### 本次更新
+            - **修复 GitHub 与 X/Twitter 连通性**：
+              - 补齐缺失的 `*githubassets.com`（GitHub JS/CSS/字体 CDN）与 `*.t.co`（X 短链）规则。
+              - 新增 **多 IP 自动故障转移与最快 IP 记忆缓存**（覆盖 `github.com`、`api.github.com`、`codeload.github.com`、`githubassets.com`、`githubusercontent.com`、`x.com`/`twitter.com`、`t.co`、`twimg.com`、`pinterest.com`、`reddit.com`、`pximg.net`），单 IP 超时 4 秒自动切备用节点。
+              - GitHub 规则自动同步（`Cealing-Host.json`）同步启用多 IP 故障转移；默认 DNS 切换为抗污染 DoH（`dnschina1.soraharu.com` + `tls://223.5.5.5` + AliDNS）。
+            - **新增浏览记录**：支持搜索、按日期分组（今天/昨天/更早）、左滑删除、长按新标签页打开/复制、一键清空，以及独立记录开关（最多保留 500 条）。
+            - **新增后台自动锁屏 & 指纹/面容解锁**：支持自定义开关、Touch ID / Face ID / 设备密码自动回退、锁定延迟（立即/30秒/1分钟/5分钟）、手动一键锁屏、后台多任务卡片自动模糊遮盖。
+            - **诊断增强**：新增一键快捷测试 `github.com`、`github.githubassets.com`、`x.com`、`pbs.twimg.com`、`t.co`、`i.pximg.net`。
+
+            > **Pixiv 说明**：`*pximg.net` 图床仍在 `Cealing-Host` 库中；`*.pixiv.net` 与 `*.fanbox.cc` 因源站拒绝伪造/空 SNI（403/421）已被上游移除，可在「设置 → 自定义」中自行测试覆盖。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

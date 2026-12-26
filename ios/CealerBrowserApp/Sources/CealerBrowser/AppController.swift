@@ -49,15 +49,27 @@ final class AppController: ObservableObject {
     @Published var isShowingSettings: Bool = false
     @Published var settingsInitialSection: SettingsTab = .rules
 
+    // Browsing history
+    @Published var historyItems: [HistoryItem] = HistoryStore.load()
+    @Published var isShowingHistory: Bool = false
+
+    // Biometric / background lock
+    @Published var isAppLocked: Bool = false
+    @Published var isPrivacyShieldActive: Bool = false
+    @Published var isAuthenticating: Bool = false
+    @Published var lockErrorMessage: String?
+
+    private var backgroundEnteredAt: Date?
     private weak var activeWebView: WKWebView?
     private var didBootstrap = false
 
     enum SettingsTab: String, CaseIterable, Identifiable {
-        case rules = "规则同步"
-        case custom = "自定义规则"
-        case cert = "CA 证书"
-        case browser = "浏览器"
-        case diag = "诊断日志"
+        case rules = "规则"
+        case custom = "自定义"
+        case privacy = "隐私锁"
+        case cert = "证书"
+        case browser = "浏览"
+        case diag = "诊断"
 
         var id: String { rawValue }
     }
@@ -82,6 +94,9 @@ final class AppController: ObservableObject {
     func bootstrap() {
         guard !didBootstrap else { return }
         didBootstrap = true
+        if settings.appLockEnabled {
+            isAppLocked = true
+        }
         startProxyIfNeeded()
         refreshCATrust()
         refreshCatalog()
@@ -90,6 +105,9 @@ final class AppController: ObservableObject {
             Task {
                 await syncRulesFromGitHub(manual: false)
             }
+        }
+        if isAppLocked {
+            unlockWithBiometrics()
         }
     }
 
@@ -101,7 +119,40 @@ final class AppController: ObservableObject {
         return elapsedHours >= Double(max(1, settings.autoSyncIntervalHours))
     }
 
+    func handleSceneInactive() {
+        if settings.hideContentInSwitcher || settings.appLockEnabled {
+            isPrivacyShieldActive = true
+        }
+    }
+
+    func handleSceneBackground() {
+        backgroundEnteredAt = Date()
+        if settings.hideContentInSwitcher || settings.appLockEnabled {
+            isPrivacyShieldActive = true
+        }
+        if settings.appLockEnabled && settings.lockTimeoutSeconds == 0 {
+            isAppLocked = true
+        }
+        if proxyRunning {
+            CoreBridge.onSleep()
+        }
+    }
+
     func handleSceneActive() {
+        isPrivacyShieldActive = false
+
+        if settings.appLockEnabled {
+            if let entered = backgroundEnteredAt {
+                let elapsed = Date().timeIntervalSince(entered)
+                if elapsed >= Double(max(0, settings.lockTimeoutSeconds)) {
+                    isAppLocked = true
+                }
+            }
+        } else {
+            isAppLocked = false
+        }
+        backgroundEnteredAt = nil
+
         if proxyRunning {
             CoreBridge.onWake()
         } else {
@@ -113,13 +164,85 @@ final class AppController: ObservableObject {
                 await syncRulesFromGitHub(manual: false)
             }
         }
-    }
-
-    func handleSceneBackground() {
-        if proxyRunning {
-            CoreBridge.onSleep()
+        if isAppLocked && !isAuthenticating {
+            unlockWithBiometrics()
         }
     }
+
+    func lockNow() {
+        guard settings.appLockEnabled else { return }
+        lockErrorMessage = nil
+        isAppLocked = true
+        unlockWithBiometrics()
+    }
+
+    func unlockWithBiometrics() {
+        guard !isAuthenticating else { return }
+        isAuthenticating = true
+        lockErrorMessage = nil
+        BiometricHelper.authenticate(reason: "解锁 Cealer 浏览器") { [weak self] success, errMsg in
+            guard let self else { return }
+            self.isAuthenticating = false
+            if success {
+                self.isAppLocked = false
+                self.lockErrorMessage = nil
+            } else {
+                self.lockErrorMessage = errMsg
+            }
+        }
+    }
+
+    // MARK: - Browsing History
+
+    func recordVisit(url: String, title: String) {
+        guard settings.recordHistory else { return }
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != BrowserTab.homeSpecialURL,
+              trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+        else { return }
+
+        if let first = historyItems.first, first.url == trimmed {
+            if !title.isEmpty && first.title != title {
+                historyItems[0].title = title
+                HistoryStore.save(historyItems)
+            }
+            return
+        }
+
+        let item = HistoryItem(
+            url: trimmed,
+            title: title.isEmpty ? (URL(string: trimmed)?.host ?? trimmed) : title,
+            visitedAt: Date()
+        )
+        historyItems.insert(item, at: 0)
+        if historyItems.count > 500 {
+            historyItems = Array(historyItems.prefix(500))
+        }
+        HistoryStore.save(historyItems)
+    }
+
+    func updateHistoryTitle(url: String, title: String) {
+        guard settings.recordHistory, !title.isEmpty else { return }
+        if let idx = historyItems.firstIndex(where: { $0.url == url }), idx < 5 {
+            if historyItems[idx].title != title {
+                historyItems[idx].title = title
+                HistoryStore.save(historyItems)
+            }
+        }
+    }
+
+    func deleteHistoryItem(_ id: UUID) {
+        historyItems.removeAll(where: { $0.id == id })
+        HistoryStore.save(historyItems)
+    }
+
+    func clearHistory() {
+        historyItems.removeAll()
+        HistoryStore.clear()
+    }
+
+    // MARK: - Proxy & Rules
 
     func startProxyIfNeeded() {
         if proxyRunning && proxyPort > 0 {
@@ -374,6 +497,7 @@ final class AppController: ObservableObject {
         }
         if let title, !title.isEmpty {
             tabs[idx].title = title
+            updateHistoryTitle(url: tabs[idx].urlString, title: title)
         }
         if let canGoBack { tabs[idx].canGoBack = canGoBack }
         if let canGoForward { tabs[idx].canGoForward = canGoForward }

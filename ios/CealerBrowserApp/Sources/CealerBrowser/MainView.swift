@@ -6,30 +6,66 @@ struct MainView: View {
     @FocusState private var isAddressFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            tabStripBar
-            browserToolbar
-            if controller.activeTab.isLoading {
-                ProgressView(value: max(0.05, controller.activeTab.progress))
-                    .progressViewStyle(.linear)
-                    .tint(.accentColor)
-                    .frame(height: 2)
-            } else {
-                Divider()
-            }
+        ZStack {
+            VStack(spacing: 0) {
+                tabStripBar
+                browserToolbar
+                if controller.activeTab.isLoading {
+                    ProgressView(value: max(0.05, controller.activeTab.progress))
+                        .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                        .frame(height: 2)
+                } else {
+                    Divider()
+                }
 
-            if let proxyErr = controller.proxyError {
-                proxyErrorBanner(proxyErr)
-            } else if controller.caTrustStatus.needsSystemSetup && !controller.settings.caBannerDismissed {
-                caHintBanner
-            }
+                if let proxyErr = controller.proxyError {
+                    proxyErrorBanner(proxyErr)
+                } else if controller.caTrustStatus.needsSystemSetup && !controller.settings.caBannerDismissed {
+                    caHintBanner
+                }
 
-            contentArea
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                contentArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(Color(uiColor: .systemBackground))
+            .blur(radius: (controller.isAppLocked || controller.isPrivacyShieldActive) ? 18 : 0)
+
+            if controller.isAppLocked {
+                LockOverlayView(
+                    isAuthenticating: controller.isAuthenticating,
+                    errorMessage: controller.lockErrorMessage,
+                    onUnlockTap: {
+                        controller.unlockWithBiometrics()
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(100)
+            } else if controller.isPrivacyShieldActive {
+                ZStack {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .ignoresSafeArea()
+                    VStack(spacing: 10) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.system(size: 44, weight: .light))
+                            .foregroundStyle(Color.accentColor)
+                        Text("Cealer 浏览器")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .transition(.opacity)
+                .zIndex(99)
+            }
         }
-        .background(Color(uiColor: .systemBackground))
+        .animation(.easeInOut(duration: 0.18), value: controller.isAppLocked)
+        .animation(.easeInOut(duration: 0.15), value: controller.isPrivacyShieldActive)
         .sheet(isPresented: $controller.isShowingSettings) {
             SettingsSheet(controller: controller, initialTab: controller.settingsInitialSection)
+        }
+        .sheet(isPresented: $controller.isShowingHistory) {
+            HistorySheet(controller: controller)
         }
         .alert("提示", isPresented: Binding(
             get: { controller.lastSyncAlert != nil },
@@ -121,7 +157,7 @@ struct MainView: View {
                     controller.goBack()
                 } label: {
                     Image(systemName: "chevron.left")
-                        .frame(width: 32, height: 32)
+                        .frame(width: 30, height: 32)
                 }
                 .disabled(!controller.activeTab.canGoBack || controller.activeTab.isHomeDirectory)
 
@@ -129,7 +165,7 @@ struct MainView: View {
                     controller.goForward()
                 } label: {
                     Image(systemName: "chevron.right")
-                        .frame(width: 32, height: 32)
+                        .frame(width: 30, height: 32)
                 }
                 .disabled(!controller.activeTab.canGoForward || controller.activeTab.isHomeDirectory)
 
@@ -141,7 +177,7 @@ struct MainView: View {
                     }
                 } label: {
                     Image(systemName: controller.activeTab.isLoading ? "xmark" : "arrow.clockwise")
-                        .frame(width: 32, height: 32)
+                        .frame(width: 30, height: 32)
                 }
             }
             .buttonStyle(.plain)
@@ -195,9 +231,29 @@ struct MainView: View {
             {
                 ShareLink(item: shareURL) {
                     Image(systemName: "square.and.arrow.up")
-                        .frame(width: 30, height: 32)
+                        .frame(width: 28, height: 32)
                 }
                 .buttonStyle(.plain)
+            }
+
+            Button {
+                controller.isShowingHistory = true
+            } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .frame(width: 28, height: 32)
+            }
+            .buttonStyle(.plain)
+            .help("浏览记录")
+
+            if controller.settings.appLockEnabled {
+                Button {
+                    controller.lockNow()
+                } label: {
+                    Image(systemName: "lock.fill")
+                        .frame(width: 28, height: 32)
+                }
+                .buttonStyle(.plain)
+                .help("立即锁定")
             }
 
             Button {
@@ -208,10 +264,10 @@ struct MainView: View {
                 if controller.isSyncingRules {
                     ProgressView()
                         .scaleEffect(0.8)
-                        .frame(width: 30, height: 32)
+                        .frame(width: 28, height: 32)
                 } else {
                     Image(systemName: "arrow.triangle.2.circlepath")
-                        .frame(width: 30, height: 32)
+                        .frame(width: 28, height: 32)
                 }
             }
             .buttonStyle(.plain)
@@ -222,7 +278,7 @@ struct MainView: View {
                 controller.openSettings(.rules)
             } label: {
                 Image(systemName: "gearshape")
-                    .frame(width: 30, height: 32)
+                    .frame(width: 28, height: 32)
             }
             .buttonStyle(.plain)
             .help("设置与诊断")
@@ -236,7 +292,7 @@ struct MainView: View {
         HStack(spacing: 10) {
             Image(systemName: "checkmark.shield")
                 .foregroundStyle(.blue)
-            Text("已启用内置 CA 信任；建议安装描述文件以完整支持 WebSocket、图片子资源与登录验证。")
+            Text("已启用内置 CA 信任；建议安装描述文件以完整支持 GitHub/X 的 JS、图片与 WebSocket 子资源。")
                 .font(.caption)
                 .foregroundStyle(.primary)
                 .lineLimit(2)

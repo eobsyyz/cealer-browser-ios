@@ -134,6 +134,7 @@ var builtinRules = &Rules{
 		"*gelbooru.com":           "",
 		"*github.com":             "",
 		"*github.io":              "",
+		"*githubassets.com":       "",
 		"*githubusercontent.com":  "",
 		"*google.com":             "g.cn",
 		"*google.com.hk":          "g.cn",
@@ -196,6 +197,7 @@ var builtinRules = &Rules{
 		"*whatsapp.net":        "",
 		// "*.x.com" on purpose: upstream's bare "*x.com" suffix-matches any
 		// host ending in "x.com" (wix.com), MatchHost enforces the dot.
+		"*.t.co":                "",
 		"*.x.com":               "",
 		"*wikibooks.org":        "",
 		"*wikidata.org":         "",
@@ -467,6 +469,7 @@ var builtinRules = &Rules{
 		"*gelbooru.com":          "108.181.143.72",
 		"*github.com":            "20.27.177.113",
 		"*github.io":             "185.199.108.153",
+		"*githubassets.com":      "185.199.108.154",
 		"*githubusercontent.com": "185.199.108.133",
 		// Upstream's 183.56.143.147 Google front is retired: 183.56.143.0/24 is
 		// shared hosting now (443 refused on .147; the rest answer VMware /
@@ -553,6 +556,7 @@ var builtinRules = &Rules{
 		"*vimeo.com":            "162.159.138.60",
 		"*whatsapp.com":         "157.240.225.60",
 		"*whatsapp.net":         "157.240.225.60",
+		"*.t.co":                "151.101.2.146",
 		"*.x.com":               "151.101.2.146",
 		"*wikibooks.org":        "185.15.59.224",
 		"*wikidata.org":         "185.15.59.224",

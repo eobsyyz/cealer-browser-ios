@@ -13,6 +13,16 @@ struct SettingsSheet: View {
     @State private var customSaveMessage: String?
     @State private var customSaveIsError: Bool = false
     @State private var testHostInput: String = "github.com"
+    @State private var showClearHistoryConfirm: Bool = false
+
+    private let quickTestHosts = [
+        "github.com",
+        "github.githubassets.com",
+        "x.com",
+        "pbs.twimg.com",
+        "t.co",
+        "i.pximg.net",
+    ]
 
     init(controller: AppController, initialTab: AppController.SettingsTab) {
         self.controller = controller
@@ -28,7 +38,7 @@ struct SettingsSheet: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 10)
 
                 Divider()
@@ -39,6 +49,8 @@ struct SettingsSheet: View {
                         rulesSyncSection
                     case .custom:
                         customRulesSection
+                    case .privacy:
+                        privacySection
                     case .cert:
                         certSection
                     case .browser:
@@ -63,6 +75,12 @@ struct SettingsSheet: View {
                 excludesText = controller.settings.excludeDomains.joined(separator: "\n")
                 controller.refreshCATrust()
                 controller.refreshLogs()
+            }
+            .confirmationDialog("确定要清空全部浏览记录吗？", isPresented: $showClearHistoryConfirm, titleVisibility: .visible) {
+                Button("清空全部", role: .destructive) {
+                    controller.clearHistory()
+                }
+                Button("取消", role: .cancel) {}
             }
         }
         .presentationDetents([.large])
@@ -157,7 +175,7 @@ struct SettingsSheet: View {
         } header: {
             Text("规则更新源（按顺序自动故障转移，直连不走系统代理）")
         } footer: {
-            Text("默认先拉取 GitHub raw，失败时自动切换 GitLab / jsDelivr 镜像。")
+            Text("内置 GitHub / X / githubassets / twimg / Fastly 多 IP 自动故障转移并记住最快可用线路。")
         }
     }
 
@@ -203,7 +221,97 @@ struct SettingsSheet: View {
         }
     }
 
-    // MARK: - 3. CA Root Certificate
+    // MARK: - 3. Privacy & Biometric App Lock
+
+    @ViewBuilder
+    private var privacySection: some View {
+        Section("浏览记录") {
+            Toggle("自动记录浏览历史", isOn: Binding(
+                get: { controller.settings.recordHistory },
+                set: {
+                    controller.settings.recordHistory = $0
+                    controller.settings.save()
+                }
+            ))
+
+            Button {
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    controller.isShowingHistory = true
+                }
+            } label: {
+                HStack {
+                    Label("查看浏览记录", systemImage: "clock.arrow.circlepath")
+                    Spacer()
+                    Text("\(controller.historyItems.count) 条")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button(role: .destructive) {
+                showClearHistoryConfirm = true
+            } label: {
+                Label("清空全部浏览记录", systemImage: "trash")
+            }
+            .disabled(controller.historyItems.isEmpty)
+        }
+
+        Section {
+            Toggle("启用后台自动锁屏（指纹/面容/密码）", isOn: Binding(
+                get: { controller.settings.appLockEnabled },
+                set: { newValue in
+                    controller.settings.appLockEnabled = newValue
+                    controller.settings.save()
+                    if !newValue {
+                        controller.isAppLocked = false
+                    }
+                }
+            ))
+
+            LabeledContent("当前可用验证", value: BiometricHelper.availableTypeName())
+
+            if controller.settings.appLockEnabled {
+                Picker("切后台后自动锁定延迟", selection: Binding(
+                    get: { controller.settings.lockTimeoutSeconds },
+                    set: {
+                        controller.settings.lockTimeoutSeconds = $0
+                        controller.settings.save()
+                    }
+                )) {
+                    Text("立即锁定").tag(0)
+                    Text("30 秒后").tag(30)
+                    Text("1 分钟后").tag(60)
+                    Text("5 分钟后").tag(300)
+                }
+
+                Button {
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        controller.lockNow()
+                    }
+                } label: {
+                    Label("立即测试锁定", systemImage: BiometricHelper.iconName())
+                }
+            }
+        } header: {
+            Text("指纹 / 面容锁屏")
+        } footer: {
+            Text("开启后，App 切到后台或冷启动时自动锁定，需使用 iPad mini 8 顶部电源键 Touch ID 指纹（或系统锁屏密码）解锁。")
+        }
+
+        Section("多任务隐私保护") {
+            Toggle("切到后台多任务卡片时自动模糊网页", isOn: Binding(
+                get: { controller.settings.hideContentInSwitcher },
+                set: {
+                    controller.settings.hideContentInSwitcher = $0
+                    controller.settings.save()
+                }
+            ))
+        }
+    }
+
+    // MARK: - 4. CA Root Certificate
 
     @ViewBuilder
     private var certSection: some View {
@@ -229,13 +337,13 @@ struct SettingsSheet: View {
             Text("3. 关键一步：前往「设置」→「通用」→「关于本机」→「证书信任设置」，打开「Cealer Browser Root CA」完全信任开关。")
                 .font(.caption)
                 .fontWeight(.semibold)
-            Text("说明：本应用已内置严格的本地 CA 锚定校验，未安装描述文件也可浏览多数页面；安装后可完整支持 WebSocket、子框架与复杂登录验证。该证书仅保存在本机沙盒，私钥不会离开设备。")
+            Text("说明：GitHub、X 等现代站点依赖大量 JS、图片、API 和 WebSocket 子资源，完成系统完全信任后才能稳定加载。该证书仅保存在本机沙盒，私钥不会离开设备。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
     }
 
-    // MARK: - 4. Browser Settings
+    // MARK: - 5. Browser Settings
 
     @ViewBuilder
     private var browserSection: some View {
@@ -282,19 +390,35 @@ struct SettingsSheet: View {
         }
     }
 
-    // MARK: - 5. Diagnostics & Logs
+    // MARK: - 6. Diagnostics & Logs
 
     @ViewBuilder
     private var diagnosticsSection: some View {
         Section("代理运行状态") {
             LabeledContent("运行状态", value: controller.proxyRunning ? "运行中" : "已停止")
             LabeledContent("监听地址", value: controller.proxyRunning ? "127.0.0.1:\(controller.proxyPort)" : "-")
-            LabeledContent("工作模式", value: "应用内 WKWebView 代理（无 VPN 权限）")
+            LabeledContent("工作模式", value: "应用内 WKWebView 代理（多 IP 故障转移）")
         }
 
         Section("单域名连通性测试") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(quickTestHosts, id: \.self) { host in
+                        Button(host) {
+                            testHostInput = host
+                            Task {
+                                await controller.runHostTest(host)
+                            }
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+
             HStack {
-                TextField("例如 github.com 或 pximg.net", text: $testHostInput)
+                TextField("例如 github.com 或 x.com", text: $testHostInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 Button("测试") {

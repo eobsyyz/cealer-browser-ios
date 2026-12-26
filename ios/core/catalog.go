@@ -25,18 +25,18 @@ type ruleCatalogEntry struct {
 }
 
 type ruleCatalogResponse struct {
-	OK                 bool               `json:"ok"`
-	ActiveLayers       []string           `json:"active_layers"`
-	HostsCount         int                `json:"hosts_count"`
-	AlterCount         int                `json:"alter_count"`
-	ExcludedCount      int                `json:"excluded_count"`
-	CacheExists        bool               `json:"cache_exists"`
-	CacheUpdatedUnix   int64              `json:"cache_updated_unix,omitempty"`
-	CacheSizeBytes     int64              `json:"cache_size_bytes,omitempty"`
-	CacheSHA256Short   string             `json:"cache_sha256_short,omitempty"`
-	ExcludedPatterns   []string           `json:"excluded_patterns,omitempty"`
-	Entries            []ruleCatalogEntry `json:"entries"`
-	Error              string             `json:"error,omitempty"`
+	OK               bool               `json:"ok"`
+	ActiveLayers     []string           `json:"active_layers"`
+	HostsCount       int                `json:"hosts_count"`
+	AlterCount       int                `json:"alter_count"`
+	ExcludedCount    int                `json:"excluded_count"`
+	CacheExists      bool               `json:"cache_exists"`
+	CacheUpdatedUnix int64              `json:"cache_updated_unix,omitempty"`
+	CacheSizeBytes   int64              `json:"cache_size_bytes,omitempty"`
+	CacheSHA256Short string             `json:"cache_sha256_short,omitempty"`
+	ExcludedPatterns []string           `json:"excluded_patterns,omitempty"`
+	Entries          []ruleCatalogEntry `json:"entries"`
+	Error            string             `json:"error,omitempty"`
 }
 
 func (e *coreEngine) getRulesCatalog() string {
@@ -163,8 +163,10 @@ func buildCatalogURL(domain string) string {
 		return "https://www.pinterest.com"
 	case "ggpht.com", "ytimg.com":
 		return "https://www.youtube.com"
-	case "githubusercontent.com":
+	case "githubusercontent.com", "githubassets.com":
 		return "https://github.com"
+	case "t.co":
+		return "https://x.com"
 	case "redditstatic.com", "redditmedia.com":
 		return "https://www.reddit.com"
 	case "patreonusercontent.com":

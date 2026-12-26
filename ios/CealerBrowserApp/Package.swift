@@ -39,6 +39,7 @@ let package = Package(
             path: "Sources/CealerBrowser",
             swiftSettings: releaseSwiftSettings,
             linkerSettings: [
+                .linkedFramework("LocalAuthentication"),
                 .linkedFramework("Network"),
                 .linkedFramework("Security"),
                 .linkedFramework("WebKit"),

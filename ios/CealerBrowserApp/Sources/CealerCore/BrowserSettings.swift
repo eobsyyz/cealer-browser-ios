@@ -12,6 +12,48 @@ public struct BookmarkItem: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct HistoryItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var url: String
+    public var title: String
+    public var visitedAt: Date
+
+    public init(id: UUID = UUID(), url: String, title: String, visitedAt: Date = Date()) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.visitedAt = visitedAt
+    }
+}
+
+public enum HistoryStore {
+    private static let maxEntries = 500
+
+    private static func fileURL() -> URL {
+        CoreBridge.resolveDataDir().appendingPathComponent("history.json")
+    }
+
+    public static func load() -> [HistoryItem] {
+        let url = fileURL()
+        guard let data = try? Data(contentsOf: url),
+              let items = try? JSONDecoder().decode([HistoryItem].self, from: data)
+        else {
+            return []
+        }
+        return items
+    }
+
+    public static func save(_ items: [HistoryItem]) {
+        let trimmed = Array(items.prefix(maxEntries))
+        guard let data = try? JSONEncoder().encode(trimmed) else { return }
+        try? data.write(to: fileURL(), options: [.atomic])
+    }
+
+    public static func clear() {
+        try? FileManager.default.removeItem(at: fileURL())
+    }
+}
+
 public enum SearchEngine: String, Codable, CaseIterable, Identifiable, Sendable {
     case duckduckgo
     case google
@@ -44,18 +86,22 @@ public struct BrowserSettings: Codable, Equatable, Sendable {
         "https://cdn.jsdelivr.net/gh/SpaceTimee/Cealing-Host@main/Cealing-Host.json",
     ]
 
+    /// Matches snirect's anti-pollution defaults first, with AliDNS as fallback.
     public static let defaultNameservers: [String] = [
+        "https://dnschina1.soraharu.com/dns-query",
+        "tls://223.5.5.5",
         "https://dns.alidns.com/dns-query",
-        "https://doh.pub/dns-query",
     ]
 
     public static let defaultBootstrapDNS: [String] = [
+        "tls://223.5.5.5",
         "223.5.5.5",
         "119.29.29.29",
     ]
 
     public static let defaultBookmarks: [BookmarkItem] = [
         BookmarkItem(title: "GitHub", url: "https://github.com"),
+        BookmarkItem(title: "X (Twitter)", url: "https://x.com"),
         BookmarkItem(title: "Wikipedia", url: "https://zh.wikipedia.org"),
         BookmarkItem(title: "Pixiv", url: "https://www.pixiv.net"),
         BookmarkItem(title: "Pinterest", url: "https://www.pinterest.com"),
@@ -83,9 +129,41 @@ public struct BrowserSettings: Codable, Equatable, Sendable {
     public var bookmarks: [BookmarkItem] = defaultBookmarks
     public var caBannerDismissed: Bool = false
 
+    // Privacy & security settings (added in v1.1.0)
+    public var recordHistory: Bool = true
+    public var appLockEnabled: Bool = false
+    public var lockTimeoutSeconds: Int = 0
+    public var hideContentInSwitcher: Bool = true
+
     private static let storageKey = "com.cealer.browser.settings.v1"
 
     public init() {}
+
+    /// Backward-compatible decoder so upgrading from v1.0.0 preserves existing settings.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        autoSyncOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoSyncOnLaunch) ?? true
+        autoSyncIntervalHours = try c.decodeIfPresent(Int.self, forKey: .autoSyncIntervalHours) ?? 12
+        ruleUpdateURLs = try c.decodeIfPresent([String].self, forKey: .ruleUpdateURLs) ?? Self.defaultRuleURLs
+        customRulesJSON = try c.decodeIfPresent(String.self, forKey: .customRulesJSON) ?? ""
+        excludeDomains = try c.decodeIfPresent([String].self, forKey: .excludeDomains) ?? []
+        nameservers = try c.decodeIfPresent([String].self, forKey: .nameservers) ?? Self.defaultNameservers
+        bootstrapDNS = try c.decodeIfPresent([String].self, forKey: .bootstrapDNS) ?? Self.defaultBootstrapDNS
+        checkHostname = try c.decodeIfPresent(String.self, forKey: .checkHostname) ?? "loose"
+        enableIPv6 = try c.decodeIfPresent(Bool.self, forKey: .enableIPv6) ?? false
+        logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "info"
+        desktopMode = try c.decodeIfPresent(Bool.self, forKey: .desktopMode) ?? true
+        searchEngine = try c.decodeIfPresent(SearchEngine.self, forKey: .searchEngine) ?? .duckduckgo
+        lastSyncTimestamp = try c.decodeIfPresent(Double.self, forKey: .lastSyncTimestamp) ?? 0
+        lastSyncSource = try c.decodeIfPresent(String.self, forKey: .lastSyncSource) ?? ""
+        lastSyncMessage = try c.decodeIfPresent(String.self, forKey: .lastSyncMessage) ?? ""
+        bookmarks = try c.decodeIfPresent([BookmarkItem].self, forKey: .bookmarks) ?? Self.defaultBookmarks
+        caBannerDismissed = try c.decodeIfPresent(Bool.self, forKey: .caBannerDismissed) ?? false
+        recordHistory = try c.decodeIfPresent(Bool.self, forKey: .recordHistory) ?? true
+        appLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .appLockEnabled) ?? false
+        lockTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .lockTimeoutSeconds) ?? 0
+        hideContentInSwitcher = try c.decodeIfPresent(Bool.self, forKey: .hideContentInSwitcher) ?? true
+    }
 
     public static func load() -> BrowserSettings {
         guard let data = UserDefaults.standard.data(forKey: storageKey),

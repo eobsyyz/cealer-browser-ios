@@ -102,40 +102,63 @@ func dialTLSWithDialer(ctx context.Context, r *rules.Rules, dialer *net.Dialer, 
 	if err != nil {
 		return nil, err
 	}
-	ip := host
+	primary := host
 	if mapped, ok := r.GetHost(host); ok && mapped != "" {
-		ip = mapped
-	}
-	d := dialer
-	if d == nil {
-		d = &net.Dialer{Timeout: 30 * time.Second}
-	}
-	raw, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
-	if err != nil {
-		return nil, err
+		primary = mapped
 	}
 	sni := host
 	if alt, ok := r.GetAlterHostname(host); ok {
 		sni = alt
 	}
-	tc := tls.Client(raw, &tls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"http/1.1"},
-	})
-	if err := tc.HandshakeContext(ctx); err != nil {
-		raw.Close()
-		return nil, err
-	}
 	policy, ok := r.GetCertVerify(host)
 	if !ok {
 		policy, _ = rules.ParseCertPolicy(true)
 	}
-	if !proxy.VerifyCert(tc, host, sni, policy, r.GetIgnoreExpiry(host)) {
-		tc.Close()
-		return nil, fmt.Errorf("certificate rejected for %s", host)
+	d := dialer
+	if d == nil {
+		d = &net.Dialer{Timeout: 30 * time.Second}
 	}
-	return tc, nil
+
+	candidates := []string{primary}
+	if port == "443" {
+		if pool := proxy.FallbackIPsForHost(host, primary); len(pool) > 0 {
+			candidates = pool
+		}
+	}
+
+	var lastErr error
+	for _, ip := range candidates {
+		attemptCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		raw, err := d.DialContext(attemptCtx, "tcp", net.JoinHostPort(ip, port))
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		tc := tls.Client(raw, &tls.Config{
+			ServerName:         sni,
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"http/1.1"},
+		})
+		if err := tc.HandshakeContext(attemptCtx); err != nil {
+			cancel()
+			raw.Close()
+			lastErr = err
+			continue
+		}
+		cancel()
+		if !proxy.VerifyCert(tc, host, sni, policy, r.GetIgnoreExpiry(host)) {
+			tc.Close()
+			lastErr = fmt.Errorf("certificate rejected for %s", host)
+			continue
+		}
+		proxy.RecordWorkingIP(host, ip)
+		return tc, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("failed to connect to %s", addr)
+	}
+	return nil, lastErr
 }
 
 func (c *RuleSyncClient) maxBytes() int64 {

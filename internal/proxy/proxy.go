@@ -331,6 +331,7 @@ func (s *ProxyServer) OnNetworkChange() {
 	}
 	s.resetDialEpoch()
 	s.closeHijackedConns()
+	ClearPreferredIPs()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -347,6 +348,7 @@ func (s *ProxyServer) OnReload() {
 	if s == nil {
 		return
 	}
+	ClearPreferredIPs()
 	s.resetDialEpoch()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
@@ -1150,6 +1152,67 @@ func (s *ProxyServer) dialUpstream(ctx context.Context, host, port, clientAddr s
 func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAddr, clientSNI, targetSNI string, alpnOffer []string) (*tls.Conn, error) {
 	dialCtx, dialCancel := s.withDialEpoch(ctx)
 	defer dialCancel()
+
+	// Use multi-IP failover when dialing real port-443 endpoints (disabled under test overrides).
+	if s.dialOutboundOverride == nil && port == "443" {
+		clientIP, _, _ := net.SplitHostPort(clientAddr)
+		primaryIP := ""
+		if s.Resolver != nil {
+			if resolved, err := s.Resolver.Resolve(dialCtx, host, net.ParseIP(clientIP)); err == nil && !isSinkholeIP(resolved) {
+				primaryIP = resolved
+			}
+		}
+		if candidates := FallbackIPsForHost(host, primaryIP); len(candidates) > 0 {
+			perAttempt := 4 * time.Second
+			if base := s.dialTimeout(); base > 0 && base < perAttempt {
+				perAttempt = base
+			}
+			var lastErr error
+			for _, ip := range candidates {
+				if dialCtx.Err() != nil {
+					if lastErr != nil {
+						return nil, lastErr
+					}
+					return nil, dialCtx.Err()
+				}
+				remoteAddr := net.JoinHostPort(ip, port)
+				attemptCtx, attemptCancel := context.WithTimeout(dialCtx, perAttempt)
+				netConn, err := s.dialOutbound(attemptCtx, remoteAddr, perAttempt)
+				if err != nil {
+					attemptCancel()
+					lastErr = fmt.Errorf("dial failed to %s: %w", remoteAddr, err)
+					logger.Upstream().Debug("fallback dial failed", "host", host, "addr", remoteAddr, "error", err)
+					continue
+				}
+
+				remoteConn := tls.Client(netConn, &tls.Config{
+					ServerName:         targetSNI,
+					InsecureSkipVerify: true, // We verify manually
+					NextProtos:         alpnOffer,
+					ClientSessionCache: &prefixedSessionCache{
+						prefix: clientSNI + "\x00" + host + "\x00" + remoteAddr + "\x00" + targetSNI + "\x00",
+						inner:  s.clientSessionCache(),
+					},
+				})
+				err = remoteConn.HandshakeContext(attemptCtx)
+				attemptCancel()
+				if err != nil {
+					netConn.Close()
+					lastErr = fmt.Errorf("remote handshake failed to %s: %w", remoteAddr, err)
+					logger.Upstream().Debug("fallback TLS handshake failed", "host", host, "addr", remoteAddr, "error", err)
+					continue
+				}
+
+				RecordWorkingIP(host, ip)
+				return remoteConn, nil
+			}
+			if s.Resolver != nil {
+				s.Resolver.Invalidate(host)
+			}
+			logger.Upstream().Warn("all fallback IPs failed", "host", host, "error", lastErr)
+			return nil, lastErr
+		}
+	}
 
 	netConn, remoteAddr, timeout, err := s.dialUpstream(dialCtx, host, port, clientAddr)
 	if err != nil {

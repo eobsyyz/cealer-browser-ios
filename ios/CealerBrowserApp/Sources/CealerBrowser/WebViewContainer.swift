@@ -176,6 +176,17 @@ struct WebViewContainer: UIViewRepresentable {
             return nil
         }
 
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            webView.scrollView.refreshControl?.endRefreshing()
+            guard let url = webView.url?.absoluteString,
+                  url.hasPrefix("http://") || url.hasPrefix("https://")
+            else { return }
+            let title = webView.title ?? ""
+            Task { @MainActor in
+                self.controller?.recordVisit(url: url, title: title)
+            }
+        }
+
         func webView(
             _ webView: WKWebView,
             didFailProvisionalNavigation navigation: WKNavigation!,
@@ -184,19 +195,20 @@ struct WebViewContainer: UIViewRepresentable {
             let nsErr = error as NSError
             if nsErr.code == NSURLErrorCancelled { return }
             webView.scrollView.refreshControl?.endRefreshing()
+            let failedURL = (nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? ""
             let html = """
             <!doctype html>
             <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>
             body{font-family:-apple-system,sans-serif;padding:40px 24px;color:#222;background:#f7f8fa;text-align:center;}
-            .card{max-width:520px;margin:40px auto;background:#fff;border-radius:16px;padding:28px;box-shadow:0 4px 18px rgba(0,0,0,.06);text-align:left;}
+            .card{max-width:540px;margin:40px auto;background:#fff;border-radius:16px;padding:28px;box-shadow:0 4px 18px rgba(0,0,0,.06);text-align:left;}
             h2{margin:0 0 10px;font-size:20px;}
-            p{line-height:1.6;color:#555;font-size:14px;word-break:break-word;}
+            p{line-height:1.65;color:#555;font-size:14px;word-break:break-word;}
             .code{font-family:ui-monospace,monospace;font-size:12px;background:#f1f3f5;padding:10px;border-radius:8px;color:#444;}
             </style></head><body><div class="card">
             <h2>无法打开该网页</h2>
-            <p class="code">\(escapeHTML(error.localizedDescription))<br>(\(nsErr.domain) \(nsErr.code))</p>
-            <p>可能原因：<br>1. 若刚修改过规则或网络切换，可尝试刷新页面或点击右上角同步最新规则。<br>2. 若访问 Pixiv 主站 (pixiv.net)，由于源站拒绝空/伪造 SNI，上游 Cealing-Host 已移除主站规则（仅保留图床 pximg.net）。<br>3. 若涉及 WebSocket 或子资源 HTTPS 报错，请在设置中安装并完全信任「Cealer Browser Root CA」描述文件。</p>
+            <p class="code">\(escapeHTML(failedURL.isEmpty ? error.localizedDescription : failedURL + "\n" + error.localizedDescription))<br>(\(nsErr.domain) \(nsErr.code))</p>
+            <p>排查建议：<br>1. <b>刷新重试</b>：代理现已内置多 IP 自动故障转移，切换线路后会自动记住最快可用 IP。<br>2. <b>安装并信任 Root CA 描述文件</b>：前往「设置 → 证书」下载描述文件并在「设置 → 通用 → 关于本机 → 证书信任设置」中开启完全信任（否则 GitHub/X 的 JS、图片、API 与 WebSocket 子资源可能加载失败）。<br>3. <b>诊断测试</b>：前往「设置 → 诊断」点击快捷测试 <code>github.com</code> / <code>x.com</code> / <code>github.githubassets.com</code> 查看具体报错。<br>4. 若访问 Pixiv 主站 (pixiv.net)，由于源站拒绝空/伪造 SNI，上游 Cealing-Host 已移除主站规则（仅保留图床 pximg.net）。</p>
             </div></body></html>
             """
             webView.loadHTMLString(html, baseURL: nil)
