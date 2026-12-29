@@ -371,11 +371,11 @@ var dialInternUpstream = func(s *ProxyServer, ctx context.Context, host, clientA
 		port = "443"
 	}
 	targetSNI := s.determineSNI(host, host)
-	rc, err := s.connectToRemote(ctx, host, port, clientAddr, host, targetSNI, []string{"http/1.1"})
+	rc, effectiveSNI, alreadyVerified, err := s.connectToRemoteVerified(ctx, host, port, clientAddr, host, targetSNI, []string{"http/1.1"})
 	if err != nil {
 		return nil, err
 	}
-	if !s.verifyServerCert(rc, host, targetSNI) {
+	if !alreadyVerified && !s.verifyServerCert(rc, host, effectiveSNI) {
 		_ = rc.Close()
 		return nil, errUpstreamCert
 	}

@@ -913,12 +913,12 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 			// also speak. Site hooks may pin their own offer.
 			matchedHook = tunnelHookFor(host, clientSNI)
 			offer := upstreamALPNOffer(hello.SupportedProtos, host, clientSNI)
-			rc, err := s.connectToRemote(ctx, host, port, clientAddr, clientSNI, targetSNI, offer)
+			rc, effectiveSNI, alreadyVerified, err := s.connectToRemoteVerified(ctx, host, port, clientAddr, clientSNI, targetSNI, offer)
 			if err != nil {
-				return nil, err // connectToRemote already logged (DNS/dial/handshake)
+				return nil, err // connectToRemoteVerified already logged (DNS/dial/handshake)
 			}
 
-			if !s.verifyServerCert(rc, clientSNI, targetSNI) {
+			if !alreadyVerified && !s.verifyServerCert(rc, clientSNI, effectiveSNI) {
 				state := rc.ConnectionState()
 				var certInfo string
 				if len(state.PeerCertificates) > 0 {
@@ -931,7 +931,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 				} else {
 					certInfo = "no certificates provided by server"
 				}
-				logger.Upstream().Warn("upstream certificate rejected", "host", host, "target_sni", targetSNI, "cert_info", certInfo)
+				logger.Upstream().Warn("upstream certificate rejected", "host", host, "target_sni", effectiveSNI, "cert_info", certInfo)
 				rc.Close()
 				return nil, errors.New("upstream certificate rejected")
 			}
@@ -1162,73 +1162,46 @@ func (s *ProxyServer) dialUpstream(ctx context.Context, host, port, clientAddr s
 }
 
 func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAddr, clientSNI, targetSNI string, alpnOffer []string) (*tls.Conn, error) {
+	rc, _, _, err := s.connectToRemoteVerified(ctx, host, port, clientAddr, clientSNI, targetSNI, alpnOffer)
+	return rc, err
+}
+
+func (s *ProxyServer) connectToRemoteVerified(ctx context.Context, host, port, clientAddr, clientSNI, targetSNI string, alpnOffer []string) (*tls.Conn, string, bool, error) {
 	dialCtx, dialCancel := s.withDialEpoch(ctx)
 	defer dialCancel()
 
-	// Use multi-IP failover when dialing real port-443 endpoints (disabled under test overrides).
+	// Use Happy-Eyeballs multi-IP + dual-SNI racing when dialing real port-443 endpoints
+	// (disabled under test overrides).
 	if s.dialOutboundOverride == nil && port == "443" {
-		clientIP, _, _ := net.SplitHostPort(clientAddr)
-		primaryIP := ""
-		if s.Resolver != nil {
-			if resolved, err := s.Resolver.Resolve(dialCtx, host, net.ParseIP(clientIP)); err == nil && !isSinkholeIP(resolved) {
-				primaryIP = resolved
-			}
-		}
-		if candidates := FallbackIPsForHost(host, primaryIP); len(candidates) > 0 {
-			perAttempt := 3 * time.Second
-			if base := s.dialTimeout(); base > 0 && base < perAttempt {
-				perAttempt = base
-			}
-			var lastErr error
-			for _, ip := range candidates {
-				if dialCtx.Err() != nil {
-					if lastErr != nil {
-						return nil, lastErr
-					}
-					return nil, dialCtx.Err()
+		if basePool := FallbackIPsForHost(host, ""); len(basePool) > 0 {
+			prefIP, prefSNI, hasPref := PreferredRoute(host)
+			primaryIP := ""
+			// Never block up to 5s on DoH when we already have a verified fallback pool;
+			// only attempt a short DNS lookup when no winning route is cached yet.
+			if !hasPref && s.Resolver != nil {
+				clientIP, _, _ := net.SplitHostPort(clientAddr)
+				dnsCtx, dnsCancel := context.WithTimeout(dialCtx, raceDNSBudget)
+				if resolved, err := s.Resolver.Resolve(dnsCtx, host, net.ParseIP(clientIP)); err == nil && !isSinkholeIP(resolved) {
+					primaryIP = resolved
 				}
-				remoteAddr := net.JoinHostPort(ip, port)
-				attemptCtx, attemptCancel := context.WithTimeout(dialCtx, perAttempt)
-				netConn, err := s.dialOutbound(attemptCtx, remoteAddr, perAttempt)
-				if err != nil {
-					attemptCancel()
-					lastErr = fmt.Errorf("dial failed to %s: %w", remoteAddr, err)
-					logger.Upstream().Debug("fallback dial failed", "host", host, "addr", remoteAddr, "error", err)
-					continue
-				}
-
-				remoteConn := tls.Client(netConn, &tls.Config{
-					ServerName:         targetSNI,
-					InsecureSkipVerify: true, // We verify manually
-					NextProtos:         alpnOffer,
-					ClientSessionCache: &prefixedSessionCache{
-						prefix: clientSNI + "\x00" + host + "\x00" + remoteAddr + "\x00" + targetSNI + "\x00",
-						inner:  s.clientSessionCache(),
-					},
-				})
-				err = remoteConn.HandshakeContext(attemptCtx)
-				attemptCancel()
-				if err != nil {
-					netConn.Close()
-					lastErr = fmt.Errorf("remote handshake failed to %s: %w", remoteAddr, err)
-					logger.Upstream().Debug("fallback TLS handshake failed", "host", host, "addr", remoteAddr, "error", err)
-					continue
-				}
-
-				RecordWorkingIP(host, ip)
-				return remoteConn, nil
+				dnsCancel()
 			}
-			if s.Resolver != nil {
-				s.Resolver.Invalidate(host)
+			candidates := FallbackIPsForHost(host, primaryIP)
+			rc, usedSNI, err := s.raceFallbackConnect(dialCtx, host, port, clientSNI, targetSNI, alpnOffer, candidates, prefIP, prefSNI, hasPref, s.dialOutbound)
+			if err != nil {
+				if s.Resolver != nil {
+					s.Resolver.Invalidate(host)
+				}
+				logger.Upstream().Warn("all fallback IPs failed", "host", host, "error", err)
+				return nil, usedSNI, false, err
 			}
-			logger.Upstream().Warn("all fallback IPs failed", "host", host, "error", lastErr)
-			return nil, lastErr
+			return rc, usedSNI, true, nil
 		}
 	}
 
 	netConn, remoteAddr, timeout, err := s.dialUpstream(dialCtx, host, port, clientAddr)
 	if err != nil {
-		return nil, err
+		return nil, targetSNI, false, err
 	}
 
 	// Handshake TLS. ALPN offer is coordinated by the caller: the upstream is
@@ -1250,10 +1223,10 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 	if err != nil {
 		netConn.Close()
 		logger.Upstream().Warn("upstream TLS handshake failed", "host", host, "error", err)
-		return nil, fmt.Errorf("remote handshake failed: %w", err)
+		return nil, targetSNI, false, fmt.Errorf("remote handshake failed: %w", err)
 	}
 
-	return remoteConn, nil
+	return remoteConn, targetSNI, false, nil
 }
 
 // verifyServerCert checks the upstream connection's certificate. hostname is

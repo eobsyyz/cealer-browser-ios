@@ -126,34 +126,45 @@ func dialTLSWithDialer(ctx context.Context, r *rules.Rules, dialer *net.Dialer, 
 		}
 	}
 
+	sniModes := []string{sni}
+	if sni != host && host != "" {
+		sniModes = append(sniModes, host)
+	}
+
 	var lastErr error
-	for _, ip := range candidates {
-		attemptCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		raw, err := d.DialContext(attemptCtx, "tcp", net.JoinHostPort(ip, port))
-		if err != nil {
+	for modeIdx, attemptSNI := range sniModes {
+		tryIPs := candidates
+		if modeIdx > 0 && len(tryIPs) > 4 {
+			tryIPs = tryIPs[:4]
+		}
+		for _, ip := range tryIPs {
+			attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			raw, err := d.DialContext(attemptCtx, "tcp", net.JoinHostPort(ip, port))
+			if err != nil {
+				cancel()
+				lastErr = err
+				continue
+			}
+			tc := tls.Client(raw, &tls.Config{
+				ServerName:         attemptSNI,
+				InsecureSkipVerify: true,
+				NextProtos:         []string{"http/1.1"},
+			})
+			if err := tc.HandshakeContext(attemptCtx); err != nil {
+				cancel()
+				raw.Close()
+				lastErr = err
+				continue
+			}
 			cancel()
-			lastErr = err
-			continue
+			if !proxy.VerifyCert(tc, host, attemptSNI, policy, r.GetIgnoreExpiry(host)) {
+				tc.Close()
+				lastErr = fmt.Errorf("certificate rejected for %s", host)
+				continue
+			}
+			proxy.RecordWorkingRoute(host, ip, attemptSNI)
+			return tc, nil
 		}
-		tc := tls.Client(raw, &tls.Config{
-			ServerName:         sni,
-			InsecureSkipVerify: true,
-			NextProtos:         []string{"http/1.1"},
-		})
-		if err := tc.HandshakeContext(attemptCtx); err != nil {
-			cancel()
-			raw.Close()
-			lastErr = err
-			continue
-		}
-		cancel()
-		if !proxy.VerifyCert(tc, host, sni, policy, r.GetIgnoreExpiry(host)) {
-			tc.Close()
-			lastErr = fmt.Errorf("certificate rejected for %s", host)
-			continue
-		}
-		proxy.RecordWorkingIP(host, ip)
-		return tc, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("failed to connect to %s", addr)

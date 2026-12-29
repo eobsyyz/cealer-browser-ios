@@ -139,7 +139,8 @@ struct WebViewContainer: UIViewRepresentable {
             observations.append(webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
                 guard let self else { return }
                 let url = wv.url?.absoluteString ?? ""
-                guard !url.isEmpty else { return }
+                // Never let loadHTMLString's about:blank overwrite the tab URL / address bar.
+                guard !url.isEmpty, url != "about:blank" else { return }
                 Task { @MainActor in
                     self.controller?.updateTabState(id: self.tabID, urlString: url)
                 }
@@ -172,9 +173,38 @@ struct WebViewContainer: UIViewRepresentable {
 
         @objc func handleRefresh(_ sender: UIRefreshControl) {
             if let webView = sender.superview?.superview as? WKWebView {
-                webView.reload()
+                if webView.url?.absoluteString == "about:blank",
+                   !lastRequestedURL.isEmpty,
+                   let retryURL = URL(string: lastRequestedURL)
+                {
+                    webView.load(URLRequest(url: retryURL))
+                } else {
+                    webView.reload()
+                }
             } else {
                 sender.endRefreshing()
+            }
+        }
+
+        // MARK: - Redirect & Scheme Guard
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.allow)
+                return
+            }
+            let scheme = (url.scheme ?? "").lowercased()
+            switch scheme {
+            case "http", "https", "about", "blob", "data", "javascript", "":
+                decisionHandler(.allow)
+            default:
+                // Ignore custom app-launch schemes (e.g. intent://, googleapp://, twitter://)
+                // so redirects do not trigger NSURLErrorUnsupportedURL (-1002) and replace the page.
+                decisionHandler(.cancel)
             }
         }
 
@@ -212,6 +242,7 @@ struct WebViewContainer: UIViewRepresentable {
             // Preserve true popup window lifecycle for OAuth / Google / X / GitHub sign-in & CAPTCHA.
             configuration.websiteDataStore = WKWebsiteDataStore.default()
             configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+            configuration.defaultWebpagePreferences.preferredContentMode = webView.configuration.defaultWebpagePreferences.preferredContentMode
             let popupWebView = WKWebView(frame: .zero, configuration: configuration)
             popupWebView.navigationDelegate = self
             popupWebView.uiDelegate = self
@@ -323,21 +354,50 @@ struct WebViewContainer: UIViewRepresentable {
         ) {
             let nsErr = error as NSError
             if nsErr.code == NSURLErrorCancelled { return }
+            // WKWebView reports PolicyDelegate interruption as WebKitErrorDomain 102 when we cancel custom schemes.
+            if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 { return }
             webView.scrollView.refreshControl?.endRefreshing()
-            let failedURL = (nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? ""
+
+            let failingURL = ((nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayURL = failingURL.isEmpty ? lastRequestedURL : failingURL
+            let caTrust = CoreBridge.checkSystemCATrust()
+            let caWarningHTML = caTrust.needsSystemSetup
+                ? "<p class=\"warn\">⚠️ 当前 Root CA 状态：<b>\(escapeHTML(caTrust.displayName))</b>。请前往「设置 → 证书」安装描述文件并在系统「证书信任设置」中开启完全信任。</p>"
+                : "<p class=\"ok\">Root CA 状态：<b>\(escapeHTML(caTrust.displayName))</b></p>"
+
+            let rawLogs = CoreBridge.getLogs(maxLines: 30)
+            let recentLines = rawLogs
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .suffix(12)
+                .joined(separator: "\n")
+            let logsHTML = recentLines.isEmpty
+                ? ""
+                : "<h3>最近代理日志（可截图排查）</h3><pre class=\"logs\">\(escapeHTML(recentLines))</pre>"
+
+            let retryHint = displayURL.isEmpty ? "" : "<p><a class=\"btn\" href=\"\(escapeHTML(displayURL))\">点击重试打开</a></p>"
+
             let html = """
             <!doctype html>
             <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>
-            body{font-family:-apple-system,sans-serif;padding:40px 24px;color:#222;background:#f7f8fa;text-align:center;}
-            .card{max-width:540px;margin:40px auto;background:#fff;border-radius:16px;padding:28px;box-shadow:0 4px 18px rgba(0,0,0,.06);text-align:left;}
+            body{font-family:-apple-system,sans-serif;padding:28px 18px;color:#222;background:#f7f8fa;}
+            .card{max-width:640px;margin:20px auto;background:#fff;border-radius:16px;padding:24px;box-shadow:0 4px 18px rgba(0,0,0,.06);}
             h2{margin:0 0 10px;font-size:20px;}
-            p{line-height:1.65;color:#555;font-size:14px;word-break:break-word;}
-            .code{font-family:ui-monospace,monospace;font-size:12px;background:#f1f3f5;padding:10px;border-radius:8px;color:#444;}
+            h3{margin:16px 0 6px;font-size:14px;color:#333;}
+            p{line-height:1.6;color:#555;font-size:14px;word-break:break-word;}
+            .code{font-family:ui-monospace,monospace;font-size:12px;background:#f1f3f5;padding:10px;border-radius:8px;color:#222;white-space:pre-wrap;word-break:break-all;}
+            .logs{font-family:ui-monospace,monospace;font-size:11px;background:#1e2229;color:#d7dde8;padding:10px;border-radius:8px;overflow-x:auto;white-space:pre-wrap;word-break:break-all;margin:0;}
+            .warn{background:#fff3cd;color:#7a4f01;padding:10px 12px;border-radius:8px;font-size:13px;}
+            .ok{color:#1b7f46;font-size:13px;}
+            .btn{display:inline-block;padding:8px 16px;border-radius:8px;background:#0a84ff;color:#fff;text-decoration:none;font-weight:600;font-size:14px;}
             </style></head><body><div class="card">
             <h2>无法打开该网页</h2>
-            <p class="code">\(escapeHTML(failedURL.isEmpty ? error.localizedDescription : failedURL + "\n" + error.localizedDescription))<br>(\(nsErr.domain) \(nsErr.code))</p>
-            <p>排查建议：<br>1. <b>刷新重试</b>：代理现已内置多 IP 自动故障转移，切换线路后会自动记住最快可用 IP。<br>2. <b>安装并信任 Root CA 描述文件</b>：前往「设置 → 证书」下载描述文件并在「设置 → 通用 → 关于本机 → 证书信任设置」中开启完全信任（否则 GitHub/X/Google 登录的 JS、API 与 WebSocket 子资源可能加载失败）。<br>3. <b>诊断测试</b>：前往「设置 → 诊断」点击快捷测试 <code>github.com</code> / <code>x.com</code> / <code>gemini.google.com</code> / <code>accounts.google.com</code> 查看具体报错。<br>4. 若访问 Pixiv 主站 (pixiv.net)，由于源站拒绝空/伪造 SNI，上游 Cealing-Host 已移除主站规则（仅保留图床 pximg.net）。</p>
+            <p class="code">\(escapeHTML((displayURL.isEmpty ? "" : displayURL + "\n") + error.localizedDescription))\n(\(escapeHTML(nsErr.domain)) \(nsErr.code))</p>
+            \(retryHint)
+            \(caWarningHTML)
+            <p>排查建议：<br>1. <b>刷新重试</b>：代理现已升级为 Watt++/FastGithub 同款并发多 IP 竞速 + 双模式 SNI（空 SNI 优先，超时自动回退真实 SNI），并记住最快可用线路。<br>2. <b>确认 Root CA 完全信任</b>：前往「设置 → 证书」检查。<br>3. <b>诊断测试</b>：前往「设置 → 诊断」快捷测试 <code>github.com</code> / <code>api.github.com</code> / <code>x.com</code> / <code>gemini.google.com</code> / <code>accounts.google.com</code>。<br>4. 若页面卡在 Google 跳转，可截图本页下方日志发回进一步定位。</p>
+            \(logsHTML)
             </div></body></html>
             """
             webView.loadHTMLString(html, baseURL: nil)
@@ -347,6 +407,7 @@ struct WebViewContainer: UIViewRepresentable {
             text.replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
         }
     }
 }

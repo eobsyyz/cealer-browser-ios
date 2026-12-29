@@ -16,10 +16,14 @@ var fallbackPools = []ipFallbackPool{
 		match: func(h string) bool {
 			return h == "github.com" || h == "www.github.com"
 		},
+		// Interleaved GitHub direct (140.82.x) and Azure edges (20.x) so the
+		// first concurrent racing wave hits multiple ASNs/regions at once.
+		// Refreshed from ittuann/GitHub-IP-hosts (2026-12-28).
 		ips: []string{
-			"20.27.177.113",
+			"140.82.114.3",
 			"20.205.243.166",
 			"140.82.121.4",
+			"20.27.177.113",
 			"140.82.113.4",
 			"140.82.114.4",
 			"140.82.112.4",
@@ -29,32 +33,59 @@ var fallbackPools = []ipFallbackPool{
 	{
 		match: func(h string) bool { return h == "api.github.com" },
 		ips: []string{
+			"140.82.113.5",
 			"20.205.243.168",
+			"140.82.114.6",
 			"140.82.121.6",
 			"140.82.113.6",
-			"140.82.114.6",
 		},
 	},
 	{
 		match: func(h string) bool { return h == "codeload.github.com" },
 		ips: []string{
+			"140.82.114.10",
 			"20.205.243.165",
+			"4.249.131.168",
 			"140.82.121.10",
 			"140.82.113.10",
-			"140.82.114.10",
+		},
+	},
+	{
+		match: func(h string) bool { return h == "alive.github.com" },
+		ips: []string{
+			"140.82.114.26",
+			"140.82.112.26",
+			"140.82.114.25",
+		},
+	},
+	{
+		match: func(h string) bool { return h == "collector.github.com" },
+		// Keep collector strictly on 140.82.114.26 (serves CN=*.github.com).
+		// 140.82.112.22 / 140.82.114.21 serve CN=*.actions.githubusercontent.com
+		// which fails collector.github.com hostname verification.
+		ips: []string{
+			"140.82.114.26",
+		},
+	},
+	{
+		match: func(h string) bool { return h == "githubstatus.com" || strings.HasSuffix(h, ".githubstatus.com") },
+		ips: []string{
+			"185.199.109.153",
+			"185.199.110.153",
+			"185.199.111.153",
 		},
 	},
 	{
 		match: func(h string) bool {
-			return h == "githubassets.com" || strings.HasSuffix(h, ".githubassets.com")
+			return h == "githubassets.com" || strings.HasSuffix(h, ".githubassets.com") || h == "docs.github.com"
 		},
 		ips: []string{
+			"185.199.108.215",
+			"185.199.109.215",
 			"185.199.108.154",
 			"185.199.109.154",
 			"185.199.110.154",
 			"185.199.111.154",
-			"185.199.108.215",
-			"185.199.109.215",
 			"185.199.110.215",
 			"185.199.111.215",
 		},
@@ -75,6 +106,23 @@ var fallbackPools = []ipFallbackPool{
 		match: func(h string) bool {
 			return h == "google.com" || strings.HasSuffix(h, ".google.com") ||
 				h == "google.com.hk" || strings.HasSuffix(h, ".google.com.hk") ||
+				h == "google.co.jp" || strings.HasSuffix(h, ".google.co.jp") ||
+				h == "google.com.tw" || strings.HasSuffix(h, ".google.com.tw") ||
+				h == "google.com.sg" || strings.HasSuffix(h, ".google.com.sg") ||
+				h == "google.co.uk" || strings.HasSuffix(h, ".google.co.uk") ||
+				h == "google.co.kr" || strings.HasSuffix(h, ".google.co.kr") ||
+				h == "google.co.in" || strings.HasSuffix(h, ".google.co.in") ||
+				h == "google.com.au" || strings.HasSuffix(h, ".google.com.au") ||
+				h == "google.com.br" || strings.HasSuffix(h, ".google.com.br") ||
+				h == "google.ca" || strings.HasSuffix(h, ".google.ca") ||
+				h == "google.de" || strings.HasSuffix(h, ".google.de") ||
+				h == "google.fr" || strings.HasSuffix(h, ".google.fr") ||
+				h == "google.it" || strings.HasSuffix(h, ".google.it") ||
+				h == "google.es" || strings.HasSuffix(h, ".google.es") ||
+				h == "google.nl" || strings.HasSuffix(h, ".google.nl") ||
+				h == "g.co" || strings.HasSuffix(h, ".g.co") ||
+				h == "goo.gl" || strings.HasSuffix(h, ".goo.gl") ||
+				h == "recaptcha.net" || strings.HasSuffix(h, ".recaptcha.net") ||
 				h == "gstatic.com" || strings.HasSuffix(h, ".gstatic.com") ||
 				h == "googleapis.com" || strings.HasSuffix(h, ".googleapis.com") ||
 				h == "googleusercontent.com" || strings.HasSuffix(h, ".googleusercontent.com") ||
@@ -160,9 +208,16 @@ var fallbackPools = []ipFallbackPool{
 	},
 }
 
+type routePref struct {
+	ip     string
+	sni    string
+	hasSNI bool
+}
+
 var (
-	preferredIPMu  sync.RWMutex
-	preferredIPMap = make(map[string]string)
+	preferredIPMu    sync.RWMutex
+	preferredIPMap   = make(map[string]string)
+	preferredRouteMp = make(map[string]routePref)
 )
 
 func normalizeFallbackHost(host string) string {
@@ -228,12 +283,44 @@ func RecordWorkingIP(host, ip string) {
 	}
 	preferredIPMu.Lock()
 	preferredIPMap[h] = ip
+	if cur, ok := preferredRouteMp[h]; ok && cur.ip != ip {
+		delete(preferredRouteMp, h)
+	}
 	preferredIPMu.Unlock()
 }
 
-// ClearPreferredIPs drops all cached winning IPs (e.g. on network change).
+// RecordWorkingRoute caches both the winning IP and effective SNI mode for host.
+func RecordWorkingRoute(host, ip, sni string) {
+	h := normalizeFallbackHost(host)
+	ip = strings.TrimSpace(ip)
+	if h == "" || ip == "" || net.ParseIP(ip) == nil {
+		return
+	}
+	preferredIPMu.Lock()
+	preferredIPMap[h] = ip
+	preferredRouteMp[h] = routePref{ip: ip, sni: sni, hasSNI: true}
+	preferredIPMu.Unlock()
+}
+
+// PreferredRoute returns the cached winning (ip, sni) pair for host, if any.
+func PreferredRoute(host string) (ip, sni string, ok bool) {
+	h := normalizeFallbackHost(host)
+	if h == "" {
+		return "", "", false
+	}
+	preferredIPMu.RLock()
+	rp, exists := preferredRouteMp[h]
+	preferredIPMu.RUnlock()
+	if !exists || !rp.hasSNI || rp.ip == "" {
+		return "", "", false
+	}
+	return rp.ip, rp.sni, true
+}
+
+// ClearPreferredIPs drops all cached winning IPs and routes (e.g. on network change).
 func ClearPreferredIPs() {
 	preferredIPMu.Lock()
 	clear(preferredIPMap)
+	clear(preferredRouteMp)
 	preferredIPMu.Unlock()
 }

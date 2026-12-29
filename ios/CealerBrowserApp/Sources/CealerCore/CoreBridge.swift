@@ -543,7 +543,11 @@ public enum CoreBridge {
             return false
         }
         var error: CFError?
-        return SecTrustEvaluateWithError(serverTrust, &error)
+        let ok = SecTrustEvaluateWithError(serverTrust, &error)
+        if !ok, let errDesc = error.map({ String(describing: $0) }) {
+            logger.error("Local CA trust evaluation failed: \(errDesc)")
+        }
+        return ok
     }
 
     private static func extractDER(fromPEM pem: String) -> Data? {

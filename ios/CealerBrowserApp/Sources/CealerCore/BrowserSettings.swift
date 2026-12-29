@@ -70,7 +70,9 @@ public enum SearchEngine: String, Codable, CaseIterable, Identifiable, Sendable 
     }
 
     public func searchURL(for query: String) -> String {
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#/%;")
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? query
         switch self {
         case .duckduckgo: return "https://duckduckgo.com/?q=\(encoded)"
         case .google: return "https://www.google.com/search?q=\(encoded)"
