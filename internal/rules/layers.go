@@ -110,6 +110,15 @@ func ValidatePattern(pattern string) error {
 	return nil
 }
 
+// stripBrackets removes surrounding square brackets from bracketed IPv6 literals
+// such as "[2a01:4f8:c2c:123f:64:5:2bd5:bab3]".
+func stripBrackets(s string) string {
+	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
 // ValidateHostTarget checks that a Hosts map target is a valid IP address or hostname.
 func ValidateHostTarget(target string) error {
 	t := strings.TrimSpace(target)
@@ -119,7 +128,8 @@ func ValidateHostTarget(target string) error {
 	if strings.Contains(t, "://") || strings.ContainsAny(t, " \t\r\n/\\?#") {
 		return fmt.Errorf("invalid host target %q: must be an IP or hostname", target)
 	}
-	if ip := net.ParseIP(t); ip != nil {
+	unbracketed := stripBrackets(t)
+	if ip := net.ParseIP(unbracketed); ip != nil {
 		return nil
 	}
 	if strings.Contains(t, ":") {
@@ -212,13 +222,48 @@ func (o *Overlay) Validate() error {
 	return nil
 }
 
+// isMiddleWildcardPattern reports whether p is an otherwise syntactically valid
+// Chromium host-rule pattern containing an interior wildcard (e.g.
+// "disney.*.edge.bamgrid.com") that the suffix-trie matcher cannot represent.
+func isMiddleWildcardPattern(p string) bool {
+	body := p
+	if strings.HasPrefix(body, "*.") {
+		body = body[2:]
+	} else if strings.HasPrefix(body, "*") {
+		body = body[1:]
+	}
+	if body == "" || !strings.Contains(body, "*") {
+		return false
+	}
+	if strings.Contains(body, "://") || strings.ContainsAny(body, " \t\r\n/\\:?#@") {
+		return false
+	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c != '*' && !isHostChar(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDeadUpstreamGeminiOverride(pattern, target string) bool {
+	if target != "47.102.115.14" {
+		return false
+	}
+	return pattern == "gemini.google.com" || pattern == "geminiweb-pa.clients6.google.com"
+}
+
 // ParseCealingHostJSON parses an upstream Cealing-Host JSON array into an Overlay
 // while preserving Snirect's safety adaptations:
 //   - skips browser-only (#) and disabled (^) entries
+//   - strips inline Chromium exclusion suffixes (e.g. "*.yahoo.com^*.media.yahoo.com")
+//   - skips Chromium-only middle-wildcard patterns (e.g. "disney.*.edge.bamgrid.com")
 //   - strips leading $ prefixes
 //   - expands *t.me -> *.t.me + t.me (and *telegram.me -> *.telegram.me + telegram.me)
 //   - skips empty hosts and loopback (127.0.0.1, ::1, 0.0.0.0) from Hosts
-//   - drops IPv6-only hosts from Hosts while keeping AlterHostname
+//   - strips IPv6 brackets and drops IPv6-only hosts from Hosts while keeping AlterHostname
+//   - skips the known-dead upstream Gemini pin (47.102.115.14) so Gemini rides the GFE pool
 //   - does not populate CertVerify or IgnoreExpiry so built-in pins stay intact
 func ParseCealingHostJSON(data []byte) (*Overlay, error) {
 	trimmed := bytes.TrimSpace(data)
@@ -283,10 +328,13 @@ func ParseCealingHostJSON(data []byte) (*Overlay, error) {
 			if err := ValidateHostTarget(ip); err != nil {
 				return nil, fmt.Errorf("Cealing-Host entry %d: %w", i, err)
 			}
-			// Drop IPv6-only hosts from Hosts while still keeping AlterHostname.
-			parsedIP := net.ParseIP(ip)
+			// Drop IPv6-only hosts (including bracketed "[2a01:...]") from Hosts
+			// while still keeping AlterHostname.
+			unbracketed := stripBrackets(ip)
+			parsedIP := net.ParseIP(unbracketed)
 			if parsedIP == nil || parsedIP.To4() != nil {
 				keepHost = true
+				ip = unbracketed
 			}
 		}
 
@@ -299,10 +347,20 @@ func ParseCealingHostJSON(data []byte) (*Overlay, error) {
 			if strings.HasPrefix(d, "#") || strings.HasPrefix(d, "^") {
 				continue
 			}
+			// Strip upstream inline Chromium exclusion suffixes (e.g. "*.yahoo.com^*.media.yahoo.com").
+			if idx := strings.IndexByte(d, '^'); idx >= 0 {
+				d = strings.TrimSpace(d[:idx])
+				if d == "" {
+					continue
+				}
+			}
 			// Strip leading $ prefix.
 			d = strings.TrimPrefix(d, "$")
 			d = normalizeHost(d)
 			if d == "" {
+				continue
+			}
+			if isMiddleWildcardPattern(d) {
 				continue
 			}
 
@@ -310,6 +368,9 @@ func ParseCealingHostJSON(data []byte) (*Overlay, error) {
 			for _, pat := range expanded {
 				if err := ValidatePattern(pat); err != nil {
 					return nil, fmt.Errorf("Cealing-Host entry %d: %w", i, err)
+				}
+				if isDeadUpstreamGeminiOverride(pat, ip) {
+					continue
 				}
 				ov.AlterHostname[pat] = sni
 				if keepHost {

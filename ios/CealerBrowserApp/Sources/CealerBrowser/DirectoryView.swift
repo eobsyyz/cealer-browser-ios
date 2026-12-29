@@ -21,6 +21,7 @@ struct DirectoryView: View {
                 || entry.pattern.lowercased().contains(q)
                 || (entry.host ?? "").lowercased().contains(q)
                 || entry.category.lowercased().contains(q)
+                || (q.contains("gmail") && entry.domain == "mail.google.com")
         }
     }
 

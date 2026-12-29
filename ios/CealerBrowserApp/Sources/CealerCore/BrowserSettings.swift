@@ -102,6 +102,9 @@ public struct BrowserSettings: Codable, Equatable, Sendable {
     public static let defaultBookmarks: [BookmarkItem] = [
         BookmarkItem(title: "GitHub", url: "https://github.com"),
         BookmarkItem(title: "X (Twitter)", url: "https://x.com"),
+        BookmarkItem(title: "Gemini", url: "https://gemini.google.com"),
+        BookmarkItem(title: "Gmail", url: "https://mail.google.com"),
+        BookmarkItem(title: "Google 账号", url: "https://accounts.google.com"),
         BookmarkItem(title: "Wikipedia", url: "https://zh.wikipedia.org"),
         BookmarkItem(title: "Pixiv", url: "https://www.pixiv.net"),
         BookmarkItem(title: "Pinterest", url: "https://www.pinterest.com"),

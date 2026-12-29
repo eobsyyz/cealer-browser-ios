@@ -53,6 +53,10 @@ var fallbackPools = []ipFallbackPool{
 			"185.199.109.154",
 			"185.199.110.154",
 			"185.199.111.154",
+			"185.199.108.215",
+			"185.199.109.215",
+			"185.199.110.215",
+			"185.199.111.215",
 		},
 	},
 	{
@@ -69,16 +73,40 @@ var fallbackPools = []ipFallbackPool{
 	},
 	{
 		match: func(h string) bool {
+			return h == "google.com" || strings.HasSuffix(h, ".google.com") ||
+				h == "google.com.hk" || strings.HasSuffix(h, ".google.com.hk") ||
+				h == "gstatic.com" || strings.HasSuffix(h, ".gstatic.com") ||
+				h == "googleapis.com" || strings.HasSuffix(h, ".googleapis.com") ||
+				h == "googleusercontent.com" || strings.HasSuffix(h, ".googleusercontent.com") ||
+				h == "youtube.com" || strings.HasSuffix(h, ".youtube.com") ||
+				h == "youtu.be" || strings.HasSuffix(h, ".youtu.be") ||
+				h == "ggpht.com" || strings.HasSuffix(h, ".ggpht.com") ||
+				h == "ytimg.com" || strings.HasSuffix(h, ".ytimg.com") ||
+				h == "blogger.com" || strings.HasSuffix(h, ".blogger.com") ||
+				h == "android.com" || strings.HasSuffix(h, ".android.com")
+		},
+		ips: []string{
+			"64.233.160.142",
+			"66.102.1.84",
+			"66.102.1.117",
+			"66.102.1.200",
+			"66.102.1.81",
+			"64.233.168.107",
+		},
+	},
+	{
+		match: func(h string) bool {
 			return h == "x.com" || strings.HasSuffix(h, ".x.com") ||
 				h == "twitter.com" || strings.HasSuffix(h, ".twitter.com") ||
 				h == "t.co" || strings.HasSuffix(h, ".t.co")
 		},
+		// Only Fastly IPs serving the real x.com leaf (146.75.33.140 serves
+		// default.ssl.fastly.net for Reddit and fails x.com hostname match).
 		ips: []string{
 			"151.101.2.146",
 			"151.101.66.146",
 			"151.101.130.146",
 			"151.101.194.146",
-			"146.75.33.140",
 		},
 	},
 	{

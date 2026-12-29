@@ -138,6 +138,8 @@ var builtinRules = &Rules{
 		"*githubusercontent.com":  "",
 		"*google.com":             "g.cn",
 		"*google.com.hk":          "g.cn",
+		"*googleapis.com":         "g.cn",
+		"*googleusercontent.com":  "g.cn",
 		"*gravatar.com":           "",
 		"*gstatic.com":            "g.cn",
 		"*hentaiverse.org":        "",
@@ -265,8 +267,8 @@ var builtinRules = &Rules{
 		"fdroid.org":                      "",
 		"forum.f-droid.org":               "",
 		"fra-storage.proton.me":           "",
-		"gemini.google.com":               "",
 		"get.docker.io":                   "",
+		"oauth2.googleapis.com":           "g.cn",
 		// CloudFront picks the distribution by Host header but requires an SNI
 		// that matches one of its certificates. graphql.api.dailymotion.com is
 		// a CloudFront-only host, so stripping SNI fails (alert 40) and sending
@@ -336,9 +338,11 @@ var builtinRules = &Rules{
 		// the old protonmail.com allowlist rejected every proton.me subdomain.
 		"*.proton.me":    []interface{}{"*.proton.me", "proton.me", "*.pr.tn", "pr.tn", "*.storage.proton.me", "*.pm.me", "*.protonmail.ch", "*.protonmail.com", "protonmail.com"},
 		"*ggpht.com":     []interface{}{"*.google.cn", "google.cn"},
-		"*google.com":    "g.cn",
-		"*google.com.hk": "g.cn",
-		"*gstatic.com":   "g.cn",
+		"*google.com":           "g.cn",
+		"*google.com.hk":        "g.cn",
+		"*googleapis.com":       "g.cn",
+		"*googleusercontent.com": "g.cn",
+		"*gstatic.com":          "g.cn",
 		"*youtube.com":   []interface{}{"*.google.cn", "google.cn"},
 		"*ytimg.com":     []interface{}{"*.google.cn", "google.cn"},
 		// android/blogger/youtu.be share the g.cn front with youtube — the old
@@ -380,8 +384,8 @@ var builtinRules = &Rules{
 		// (2026-10-29), so both Discourse leaves are allowed.
 		"status.huggingface.co":  []interface{}{"status.singpass.gov.sg"},
 		"discuss.huggingface.co": []interface{}{"*.hosted-by-discourse.com", "hosted-by-discourse.com", "*.discourse.org", "discourse.org"},
-		"gemini.google.com":      false,
 		"gemini.gstatic.com":     "g.cn",
+		"oauth2.googleapis.com":  "g.cn",
 		// 1.1.4.55 moved identity.flickr.com to 34.192.66.226, whose empty-SNI
 		// default vhost presents Flickr's own Amazon-issued leaf
 		// (CN=flickr.com, SANs flickr.com / *.flickr.com / flic.kr) instead of
@@ -484,6 +488,8 @@ var builtinRules = &Rules{
 		// probes from a Tencent Cloud GZ VPS, re-checked 2026-10-29.
 		"*google.com":             "64.233.160.142",
 		"*google.com.hk":          "64.233.160.142",
+		"*googleapis.com":         "64.233.160.142",
+		"*googleusercontent.com":  "64.233.160.142",
 		"*gravatar.com":           "192.0.80.240",
 		"*gstatic.com":            "64.233.160.142",
 		"*hentaiverse.org":        "178.162.151.56",
@@ -652,7 +658,6 @@ var builtinRules = &Rules{
 		"fdroid.org":                      "37.218.243.72",
 		"forum.f-droid.org":               "37.218.242.53",
 		"fra-storage.proton.me":           "185.205.70.10",
-		"gemini.google.com":               "47.102.115.14",
 		"get.docker.io":                   "elb-io.us-east-1.aws.dckr.io",
 		// Dial the distribution's own name instead of an edge IP: CloudFront
 		// rotates all four 18.245.86.x edges per resolver answer, while the
@@ -764,6 +769,13 @@ var builtinRules = &Rules{
 		"cdn1.cdn-telegram.org": true,
 		"cdn4.cdn-telegram.org": true,
 		"cdn5.cdn-telegram.org": true,
+		// All four Fastly empty-SNI fallback edges (151.101.{2,66,130,194}.146)
+		// serve X's real leaf (SANs: *.twitter.com, *.x.com, t.co, twitter.com, x.com)
+		// expired on 2025-12-20; full CA signature + EKU + hostname checks still run.
+		"x.com":        true,
+		"*.x.com":      true,
+		"*twitter.com": true,
+		"*.t.co":       true,
 	},
 	// Pre-sorted key indexes are NOT populated here. LoadRules() calls Init(),
 	// which rebuilds them from the maps above via buildRuleIndex — the maps are

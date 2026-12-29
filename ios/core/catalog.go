@@ -101,6 +101,35 @@ func (e *coreEngine) getRulesCatalog() string {
 		})
 	}
 
+	// Add well-known Google subdomains covered by *google.com so searching
+	// "gmail", "gemini", or "accounts" finds direct links immediately.
+	if gHost, ok := snap.Hosts["*google.com"]; ok && gHost != "" {
+		gAlter := snap.AlterHostname["*google.com"]
+		gLayer := string(snap.HostsLayers["*google.com"])
+		if gLayer == "" {
+			gLayer = string(rules.LayerBuiltin)
+		}
+		existing := make(map[string]struct{}, len(entries))
+		for _, ent := range entries {
+			existing[ent.Domain] = struct{}{}
+		}
+		for _, extra := range []string{"mail.google.com", "gemini.google.com", "accounts.google.com"} {
+			if _, seen := existing[extra]; seen {
+				continue
+			}
+			entries = append(entries, ruleCatalogEntry{
+				Pattern:  extra,
+				Domain:   extra,
+				URL:      "https://" + extra,
+				Host:     gHost,
+				AlterSNI: gAlter,
+				HasAlter: true,
+				Layer:    gLayer,
+				Category: categorizeDomain(extra),
+			})
+		}
+	}
+
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].Category != entries[j].Category {
 			return entries[i].Category < entries[j].Category
@@ -171,7 +200,7 @@ func buildCatalogURL(domain string) string {
 		return "https://www.reddit.com"
 	case "patreonusercontent.com":
 		return "https://www.patreon.com"
-	case "gstatic.com":
+	case "gstatic.com", "googleapis.com", "googleusercontent.com":
 		return "https://www.google.com"
 	case "wikimedia.org":
 		return "https://www.wikipedia.org"

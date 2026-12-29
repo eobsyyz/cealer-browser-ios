@@ -267,15 +267,36 @@ func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr st
 			logger.Upstream().Debug("github intern round-trip failed", "host", host, "path", req.URL.Path, "error", err)
 			return
 		}
+		isUpgrade := resp.StatusCode == http.StatusSwitchingProtocols
 		err = resp.Write(idleClient)
 		_ = resp.Body.Close()
 		if err != nil {
+			return
+		}
+		if isUpgrade {
+			s.tunnel(newGitHubBufferedConn(idleClient, cbr), newGitHubBufferedConn(idleRemote, rbr))
 			return
 		}
 		if req.Close || resp.Close {
 			return
 		}
 	}
+}
+
+type githubBufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func newGitHubBufferedConn(c net.Conn, r *bufio.Reader) net.Conn {
+	if r == nil || r.Buffered() == 0 {
+		return c
+	}
+	return &githubBufferedConn{Conn: c, r: r}
+}
+
+func (bc *githubBufferedConn) Read(p []byte) (int, error) {
+	return bc.r.Read(p)
 }
 
 func normalizeGitHubHost(host string) string {

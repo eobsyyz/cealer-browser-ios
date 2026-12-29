@@ -970,7 +970,19 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 	// upstream connect + cert verification; on its failure the handshake
 	// aborts and we clean up any half-opened upstream connection.
 	tlsClientConn := tls.Server(clientConn, clientTLS)
-	hsCtx, hsCancel := context.WithTimeout(ctx, s.dialTimeout())
+	hsTimeout := s.dialTimeout()
+	if s.dialOutboundOverride == nil && port == "443" {
+		if n := len(FallbackIPsForHost(host, "")); n > 0 {
+			budget := time.Duration(n) * 3 * time.Second
+			if budget > 25*time.Second {
+				budget = 25 * time.Second
+			}
+			if budget > hsTimeout {
+				hsTimeout = budget
+			}
+		}
+	}
+	hsCtx, hsCancel := context.WithTimeout(ctx, hsTimeout)
 	err := tlsClientConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
@@ -1163,7 +1175,7 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 			}
 		}
 		if candidates := FallbackIPsForHost(host, primaryIP); len(candidates) > 0 {
-			perAttempt := 4 * time.Second
+			perAttempt := 3 * time.Second
 			if base := s.dialTimeout(); base > 0 && base < perAttempt {
 				perAttempt = base
 			}

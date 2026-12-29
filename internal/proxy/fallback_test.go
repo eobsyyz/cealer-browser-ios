@@ -30,10 +30,19 @@ func TestFallbackIPsForHost(t *testing.T) {
 		t.Fatalf("expected winning IP promoted first, got %v", promoted)
 	}
 
-	// X, t.co, twimg, and githubassets all have pools.
-	for _, h := range []string{"x.com", "api.x.com", "t.co", "pbs.twimg.com", "github.githubassets.com", "i.pximg.net"} {
+	// X, t.co, twimg, githubassets, and Google/Gemini/OAuth all have pools.
+	for _, h := range []string{
+		"x.com", "api.x.com", "t.co", "pbs.twimg.com",
+		"github.githubassets.com", "i.pximg.net",
+		"gemini.google.com", "accounts.google.com", "oauth2.googleapis.com", "lh3.googleusercontent.com", "mail.google.com",
+	} {
 		if got := FallbackIPsForHost(h, ""); len(got) == 0 {
 			t.Fatalf("expected fallback pool for %s", h)
+		}
+	}
+	for _, ip := range FallbackIPsForHost("x.com", "") {
+		if ip == "146.75.33.140" {
+			t.Fatalf("146.75.33.140 (Reddit Fastly leaf) must not be in x.com pool")
 		}
 	}
 

@@ -21,6 +21,10 @@ struct SettingsSheet: View {
         "x.com",
         "pbs.twimg.com",
         "t.co",
+        "gemini.google.com",
+        "accounts.google.com",
+        "oauth2.googleapis.com",
+        "mail.google.com",
         "i.pximg.net",
     ]
 
