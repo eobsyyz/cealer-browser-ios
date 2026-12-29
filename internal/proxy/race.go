@@ -93,9 +93,9 @@ func buildRaceWavesForHost(
 		alt = append(alt, a)
 	}
 
-	// GitHub primary group: ALWAYS prefer real SNI + TLSRecordSplitConn first
-	// (APAC Anycast + 140.82.x). Fall back to empty SNI only if all fail.
-	if isGitHubPrimaryHost(host) && clientSNI != "" {
+	// GitHub web/API/static hosts: ALWAYS prefer real SNI + TLSRecordSplitConn first.
+	// Fall back to empty SNI only if all record-split attempts fail.
+	if isGitHubRecordSplitHost(host) && clientSNI != "" {
 		if hasPreferredSNI && preferredIP != "" && preferredSNI == clientSNI {
 			addPrimary(preferredIP, clientSNI, true)
 		}

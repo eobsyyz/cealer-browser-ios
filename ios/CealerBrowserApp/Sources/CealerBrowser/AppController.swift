@@ -282,16 +282,19 @@ final class AppController: ObservableObject {
         refreshCatalog()
     }
 
+    private var configuredProxyPort: Int = 0
+
     /// Configures WKWebsiteDataStore.default().proxyConfigurations (iOS/iPadOS 17+)
     /// so every WKWebView routes HTTP/HTTPS/WSS traffic to the in-process Go proxy.
     /// Requires NO NetworkExtension entitlement and works with a free Apple ID in Sideloadly.
     func configureSharedWebDataStoreProxy(port: Int) {
-        guard port > 0, let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+        guard port > 0, port != configuredProxyPort, let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             return
         }
         let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
         let proxyConfig = ProxyConfiguration(httpCONNECTProxy: endpoint)
         WKWebsiteDataStore.default().proxyConfigurations = [proxyConfig]
+        configuredProxyPort = port
     }
 
     func syncRulesFromGitHub(manual: Bool) async {

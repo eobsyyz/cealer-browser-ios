@@ -771,11 +771,14 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		host = r.Host
 		port = "443"
 	}
+	RecordConnectTrace(host, port, "connect", r.RemoteAddr)
+	logger.Client().Info("CONNECT received", "host", host, "port", port)
 
 	// 1. Hijack connection
 	rawClientConn, err := s.hijackConnection(w)
 	if err != nil {
-		logger.Client().Debug("hijack failed", "host", host, "error", err)
+		logger.Client().Warn("hijack failed", "host", host, "error", err)
+		RecordConnectTrace(host, port, "hijack_err", err.Error())
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -790,6 +793,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Respond 200 OK to client
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		RecordConnectTrace(host, port, "write_200_err", err.Error())
 		clientConn.Close()
 		return
 	}
@@ -916,6 +920,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 	err := tlsClientConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
+		RecordConnectTrace(effectiveHost, port, "client_tls_err", err.Error())
 		if errors.Is(err, errSinkholeIP) || isExpectedClientHandshakeAbort(err) {
 			logger.Client().Debug("client TLS handshake aborted", "host", effectiveHost, "error", err)
 		} else {
@@ -935,6 +940,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 
 	// 5. Built-in local diagnostic virtual host (never dials upstream).
 	if normalizeFallbackHost(host) == diagVirtualHost || normalizeFallbackHost(clientSNI) == diagVirtualHost {
+		RecordConnectTrace(clientSNI, port, "diag", "local")
 		s.serveDiagVirtualHost(tlsClientConn)
 		return
 	}
@@ -947,6 +953,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 
 	remoteConn, effectiveSNI, alreadyVerified, err := s.connectToRemoteVerified(ctx, host, port, clientAddr, clientSNI, targetSNI, offer)
 	if err != nil {
+		RecordConnectTrace(clientSNI, port, "upstream_err", err.Error())
 		RecordUnmatchedOrFailedHost(clientSNI, "failed", err.Error())
 		if isGFEHost(clientSNI) {
 			RecordGoogleLoginTrace(clientSNI, "/", 0, "", 0, "", err.Error())
@@ -973,6 +980,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 		}
 		certErr := fmt.Errorf("upstream certificate rejected (%s)", certInfo)
 		logger.Upstream().Warn("upstream certificate rejected", "host", host, "target_sni", effectiveSNI, "cert_info", certInfo)
+		RecordConnectTrace(clientSNI, port, "upstream_err", certErr.Error())
 		RecordUnmatchedOrFailedHost(clientSNI, "failed", certErr.Error())
 		_ = remoteConn.Close()
 		if isHTTPConnect {
@@ -983,6 +991,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 	}
 
 	remoteIP := remoteIPFromConn(remoteConn)
+	RecordConnectTrace(clientSNI, port, "ok", fmt.Sprintf("ip=%s sni=%q", remoteIP, effectiveSNI))
 	logger.Upstream().Debug("tls tunnel established", "host", host, "remote_ip", remoteIP, "alpn", remoteConn.ConnectionState().NegotiatedProtocol)
 
 	// 7. Forward over HTTP/1.1 (strips Alt-Svc, preserves multi-value Set-Cookie

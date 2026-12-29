@@ -23,6 +23,22 @@ func isGitHubPrimaryHost(h string) bool {
 	}
 }
 
+// isGitHubRecordSplitHost reports whether host should prefer real SNI +
+// TLSRecordSplitConn before falling back to empty SNI. Real China device
+// telemetry on v1.4.0 showed github.com (285ms vs 743ms) and
+// github.githubassets.com (1791ms vs 4s timeout) both work best with split.
+func isGitHubRecordSplitHost(h string) bool {
+	h = normalizeFallbackHost(h)
+	if isGitHubPrimaryHost(h) {
+		return true
+	}
+	return h == "docs.github.com" ||
+		h == "githubassets.com" || strings.HasSuffix(h, ".githubassets.com") ||
+		h == "githubusercontent.com" || strings.HasSuffix(h, ".githubusercontent.com") ||
+		h == "github.io" || strings.HasSuffix(h, ".github.io") ||
+		h == "githubstatus.com" || strings.HasSuffix(h, ".githubstatus.com")
+}
+
 func isGFEHost(h string) bool {
 	h = normalizeFallbackHost(h)
 	return h == "google.com" || strings.HasSuffix(h, ".google.com") ||

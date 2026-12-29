@@ -63,12 +63,25 @@ type LocalMITMLeafInfo struct {
 	LastProbeAt    string `json:"last_probe_at,omitempty"`
 }
 
+// ConnectTraceEntry records every CONNECT request received by the local proxy.
+type ConnectTraceEntry struct {
+	TS     string `json:"ts"`
+	Host   string `json:"host"`
+	Port   string `json:"port"`
+	Mode   string `json:"mode"` // connect | mitm | diag | direct | client_tls_err | upstream_err | ok
+	Detail string `json:"detail,omitempty"`
+}
+
+const maxConnectTraceLen = 30
+
 var (
 	diagMu             sync.Mutex
 	failedEvents       []failedHostEvent
 	googleLoginTrace   []GoogleLoginTraceEntry
+	connectTrace       []ConnectTraceEntry
 	lastLocalMITMProbe LocalMITMLeafInfo
 
+	totalConnectRequests    atomic.Uint64
 	altSvcStrippedCount     atomic.Uint64
 	responsesWithSetCookie  atomic.Uint64
 	multiSetCookieResponses atomic.Uint64
@@ -80,6 +93,35 @@ var (
 	stickyGFEIndex  int
 	stickyGFELatMap = make(map[string]time.Duration)
 )
+
+// RecordConnectTrace appends a CONNECT lifecycle event to the diagnostic buffer.
+func RecordConnectTrace(host, port, mode, detail string) {
+	if mode == "connect" {
+		totalConnectRequests.Add(1)
+	}
+	entry := ConnectTraceEntry{
+		TS:     time.Now().Format("15:04:05"),
+		Host:   normalizeFallbackHost(host),
+		Port:   port,
+		Mode:   mode,
+		Detail: truncateDiag(detail, 120),
+	}
+	diagMu.Lock()
+	connectTrace = append(connectTrace, entry)
+	if len(connectTrace) > maxConnectTraceLen {
+		connectTrace = append([]ConnectTraceEntry(nil), connectTrace[len(connectTrace)-maxConnectTraceLen:]...)
+	}
+	diagMu.Unlock()
+}
+
+// SnapshotConnectTrace returns total CONNECT count and last 30 trace entries.
+func SnapshotConnectTrace() (uint64, []ConnectTraceEntry) {
+	diagMu.Lock()
+	out := make([]ConnectTraceEntry, len(connectTrace))
+	copy(out, connectTrace)
+	diagMu.Unlock()
+	return totalConnectRequests.Load(), out
+}
 
 // RecordUnmatchedOrFailedHost records a host that took DIRECT (unmatched) or failed upstream.
 func RecordUnmatchedOrFailedHost(host, kind, errText string) {

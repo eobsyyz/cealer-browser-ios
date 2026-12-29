@@ -40,6 +40,8 @@ type FullDiagnosticsReport struct {
 	AppVersion             string                  `json:"app_version,omitempty"`
 	CATrustStatus          string                  `json:"ca_trust_status,omitempty"`
 	LocalMITMProbe         LocalMITMLeafInfo       `json:"local_mitm_probe"`
+	TotalConnectRequests   uint64                  `json:"total_connect_requests"`
+	ConnectTrace           []ConnectTraceEntry     `json:"connect_trace"`
 	GitHubTransportMatrix  []TransportMatrixEntry  `json:"github_transport_matrix"`
 	GFEEndpointHealth      []GFEEndpointHealth     `json:"gfe_endpoint_health"`
 	UnmatchedOrFailedHosts []FailedHostRecord      `json:"unmatched_or_failed_hosts"`
@@ -128,11 +130,14 @@ func (s *ProxyServer) RunFullDiagnostics(ctx context.Context, caTrustStatus, app
 	if wkErrors == nil {
 		wkErrors = []interface{}{}
 	}
+	totalConns, connTrace := SnapshotConnectTrace()
 	report := FullDiagnosticsReport{
 		GeneratedAt:            time.Now().Format(time.RFC3339),
 		AppVersion:             appVersion,
 		CATrustStatus:          caTrustStatus,
 		LocalMITMProbe:         SnapshotLocalMITMProbe(),
+		TotalConnectRequests:   totalConns,
+		ConnectTrace:           connTrace,
 		GitHubTransportMatrix:  probeGitHubTransportMatrix(ctx),
 		GFEEndpointHealth:      probeGFEEndpointHealth(ctx),
 		UnmatchedOrFailedHosts: SnapshotUnmatchedOrFailedHosts(),
