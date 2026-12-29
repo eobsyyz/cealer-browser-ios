@@ -398,10 +398,55 @@ struct SettingsSheet: View {
 
     @ViewBuilder
     private var diagnosticsSection: some View {
+        Section("一键诊断（5 秒定位）") {
+            Text("自动探测本地 diag.cealer.local（证书链/ALPN/多 Set-Cookie）、GitHub 三模式传输矩阵、GFE Sticky IP 健康度、最近 60s 未匹配/失败域名、Google 登录轨迹与 WKWebView 错误。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            HStack {
+                Button {
+                    Task {
+                        await controller.runFullDiagnostics()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if controller.isRunningFullDiag {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "stethoscope")
+                        }
+                        Text(controller.isRunningFullDiag ? "正在诊断..." : "运行一键诊断")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(controller.isRunningFullDiag)
+
+                Spacer()
+
+                if !controller.fullDiagReport.isEmpty {
+                    Button("复制报告") {
+                        UIPasteboard.general.string = controller.fullDiagReport
+                        controller.lastSyncAlert = "已复制诊断报告"
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            if !controller.fullDiagReport.isEmpty {
+                ScrollView(.vertical) {
+                    Text(controller.fullDiagReport)
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 260)
+            }
+        }
+
         Section("代理运行状态") {
             LabeledContent("运行状态", value: controller.proxyRunning ? "运行中" : "已停止")
             LabeledContent("监听地址", value: controller.proxyRunning ? "127.0.0.1:\(controller.proxyPort)" : "-")
-            LabeledContent("工作模式", value: "应用内 WKWebView 代理（多 IP 故障转移）")
+            LabeledContent("工作模式", value: "应用内 WKWebView 代理（TLS 分片 + Sticky GFE）")
         }
 
         Section("单域名连通性测试") {

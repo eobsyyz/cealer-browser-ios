@@ -23,15 +23,15 @@ struct WebViewContainer: UIViewRepresentable {
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.applicationNameForUserAgent = "Version/18.0 Safari/605.1.15"
         config.defaultWebpagePreferences.preferredContentMode = desktopMode ? .desktop : .mobile
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
-        // Do NOT hardcode an outdated Safari UA string (e.g. Version/18.2):
-        // iPadOS sends an authentic desktop Safari UA when preferredContentMode = .desktop,
-        // avoiding Google "browser may not be secure" and X bot-check mismatches.
+        // Keep customUserAgent nil so iPadOS preserves real OS/WebKit version tokens
+        // alongside applicationNameForUserAgent = "Version/18.0 Safari/605.1.15".
         webView.customUserAgent = nil
 
         let refresh = UIRefreshControl()
@@ -361,6 +361,14 @@ struct WebViewContainer: UIViewRepresentable {
             let failingURL = ((nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let displayURL = failingURL.isEmpty ? lastRequestedURL : failingURL
+            Task { @MainActor in
+                self.controller?.recordWKWebViewError(
+                    url: displayURL,
+                    domain: nsErr.domain,
+                    code: nsErr.code,
+                    message: error.localizedDescription
+                )
+            }
             let caTrust = CoreBridge.checkSystemCATrust()
             let caWarningHTML = caTrust.needsSystemSetup
                 ? "<p class=\"warn\">⚠️ 当前 Root CA 状态：<b>\(escapeHTML(caTrust.displayName))</b>。请前往「设置 → 证书」安装描述文件并在系统「证书信任设置」中开启完全信任。</p>"
@@ -401,6 +409,27 @@ struct WebViewContainer: UIViewRepresentable {
             </div></body></html>
             """
             webView.loadHTMLString(html, baseURL: nil)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFail navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            let nsErr = error as NSError
+            if nsErr.code == NSURLErrorCancelled { return }
+            webView.scrollView.refreshControl?.endRefreshing()
+            let failingURL = ((nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayURL = failingURL.isEmpty ? (webView.url?.absoluteString ?? lastRequestedURL) : failingURL
+            Task { @MainActor in
+                self.controller?.recordWKWebViewError(
+                    url: displayURL,
+                    domain: nsErr.domain,
+                    code: nsErr.code,
+                    message: error.localizedDescription
+                )
+            }
         }
 
         private func escapeHTML(_ text: String) -> String {

@@ -23,8 +23,9 @@ var (
 )
 
 type raceAttempt struct {
-	ip  string
-	sni string
+	ip          string
+	sni         string
+	recordSplit bool
 }
 
 type raceWin struct {
@@ -57,28 +58,54 @@ func buildRaceWaves(
 	hasPreferredSNI bool,
 	allowAltSNI bool,
 ) (primary, alt []raceAttempt) {
+	return buildRaceWavesForHost("", candidates, clientSNI, targetSNI, preferredIP, preferredSNI, hasPreferredSNI, allowAltSNI)
+}
+
+func buildRaceWavesForHost(
+	host string,
+	candidates []string,
+	clientSNI, targetSNI string,
+	preferredIP, preferredSNI string,
+	hasPreferredSNI bool,
+	allowAltSNI bool,
+) (primary, alt []raceAttempt) {
 	seen := make(map[raceAttempt]struct{}, len(candidates)*2)
-	addPrimary := func(ip, sni string) {
+	addPrimary := func(ip, sni string, split bool) {
 		if ip == "" {
 			return
 		}
-		a := raceAttempt{ip: ip, sni: sni}
+		a := raceAttempt{ip: ip, sni: sni, recordSplit: split}
 		if _, ok := seen[a]; ok {
 			return
 		}
 		seen[a] = struct{}{}
 		primary = append(primary, a)
 	}
-	addAlt := func(ip, sni string) {
+	addAlt := func(ip, sni string, split bool) {
 		if ip == "" || len(alt) >= raceMaxAltSNICandidates {
 			return
 		}
-		a := raceAttempt{ip: ip, sni: sni}
+		a := raceAttempt{ip: ip, sni: sni, recordSplit: split}
 		if _, ok := seen[a]; ok {
 			return
 		}
 		seen[a] = struct{}{}
 		alt = append(alt, a)
+	}
+
+	// GitHub primary group: ALWAYS prefer real SNI + TLSRecordSplitConn first
+	// (APAC Anycast + 140.82.x). Fall back to empty SNI only if all fail.
+	if isGitHubPrimaryHost(host) && clientSNI != "" {
+		if hasPreferredSNI && preferredIP != "" && preferredSNI == clientSNI {
+			addPrimary(preferredIP, clientSNI, true)
+		}
+		for _, ip := range candidates {
+			addPrimary(ip, clientSNI, true)
+		}
+		for _, ip := range candidates {
+			addAlt(ip, "", false)
+		}
+		return primary, alt
 	}
 
 	firstSNI := targetSNI
@@ -90,28 +117,28 @@ func buildRaceWaves(
 
 	if hasPreferredSNI && preferredIP != "" {
 		if preferredSNI == clientSNI && !allowAltSNI && targetSNI != clientSNI {
-			addPrimary(preferredIP, targetSNI)
+			addPrimary(preferredIP, targetSNI, false)
 		} else {
-			addPrimary(preferredIP, preferredSNI)
+			addPrimary(preferredIP, preferredSNI, false)
 		}
 	}
 
 	for _, ip := range candidates {
-		addPrimary(ip, firstSNI)
+		addPrimary(ip, firstSNI, false)
 	}
 	if allowAltSNI && secondSNI != firstSNI {
 		for _, ip := range candidates {
-			addAlt(ip, secondSNI)
+			addAlt(ip, secondSNI, false)
 		}
 	}
 	return primary, alt
 }
 
-// raceFallbackConnect performs Watt++/FastGithub-style Happy-Eyeballs racing
-// across multiple verified edge IPs (and, after a brief hedge delay, real-SNI
-// fallback when allowed). Each candidate runs full TLS verification inside the
-// race so a bad-certificate edge can never steal the win. All losing attempts
-// are canceled immediately and closed cleanly.
+// raceFallbackConnect performs Happy-Eyeballs racing across verified edge IPs.
+// For GitHub primary hosts, it uses real SNI + TLSRecordSplitConn first.
+// For GFE hosts, it uses the Sticky GFE IP first and only rotates on failure.
+// Every candidate runs full TLS cert verification inside the race so a bad-cert
+// edge can never steal the win. All losing attempts are canceled and closed.
 func (s *ProxyServer) raceFallbackConnect(
 	ctx context.Context,
 	host, port, clientSNI, targetSNI string,
@@ -121,8 +148,31 @@ func (s *ProxyServer) raceFallbackConnect(
 	hasPreferredSNI bool,
 	dialFn func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error),
 ) (*tls.Conn, string, error) {
+	isGFE := isGFEHost(host)
+	if isGFE {
+		sticky := GetStickyGFEIP(gfeIPPool)
+		if sticky != "" {
+			preferredIP = sticky
+			preferredSNI = targetSNI
+			hasPreferredSNI = true
+			// Put sticky IP strictly first without shuffling other GFE IPs unless sticky fails.
+			ordered := make([]string, 0, len(candidates)+1)
+			ordered = append(ordered, sticky)
+			for _, ip := range candidates {
+				if ip != sticky {
+					ordered = append(ordered, ip)
+				}
+			}
+			candidates = ordered
+		}
+	}
+
 	allowAlt := s.allowClientSNIFallback(clientSNI, targetSNI)
-	primary, alt := buildRaceWaves(candidates, clientSNI, targetSNI, preferredIP, preferredSNI, hasPreferredSNI, allowAlt)
+	if isGFE {
+		// GFE must stay on SNI=g.cn (real SNI is blocked in CN).
+		allowAlt = false
+	}
+	primary, alt := buildRaceWavesForHost(host, candidates, clientSNI, targetSNI, preferredIP, preferredSNI, hasPreferredSNI, allowAlt)
 	if len(primary) == 0 && len(alt) == 0 {
 		return nil, "", fmt.Errorf("no fallback candidates for %s", host)
 	}
@@ -150,18 +200,27 @@ func (s *ProxyServer) raceFallbackConnect(
 
 	launch := func(att raceAttempt) {
 		go func() {
+			start := time.Now()
 			remoteAddr := net.JoinHostPort(att.ip, port)
 			attemptCtx, attemptCancel := context.WithTimeout(raceCtx, perAttempt)
 			defer attemptCancel()
 
 			netConn, err := dialFn(attemptCtx, remoteAddr, perAttempt)
 			if err != nil {
-				logger.Upstream().Debug("race dial failed", "host", host, "addr", remoteAddr, "sni", att.sni, "error", err)
+				logger.Upstream().Debug("race dial failed", "host", host, "addr", remoteAddr, "sni", att.sni, "split", att.recordSplit, "error", err)
+				if isGFE {
+					RotateStickyGFEIP(gfeIPPool, att.ip)
+				}
 				errCh <- fmt.Errorf("dial failed to %s (sni=%q): %w", remoteAddr, att.sni, err)
 				return
 			}
 
-			remoteConn := tls.Client(netConn, &tls.Config{
+			var wireConn net.Conn = netConn
+			if att.recordSplit {
+				wireConn = NewTLSRecordSplitConn(netConn)
+			}
+
+			remoteConn := tls.Client(wireConn, &tls.Config{
 				ServerName:         att.sni,
 				InsecureSkipVerify: true, // Verified below inside the race
 				NextProtos:         alpnOffer,
@@ -172,16 +231,23 @@ func (s *ProxyServer) raceFallbackConnect(
 			})
 			if err := remoteConn.HandshakeContext(attemptCtx); err != nil {
 				_ = netConn.Close()
-				logger.Upstream().Debug("race TLS handshake failed", "host", host, "addr", remoteAddr, "sni", att.sni, "error", err)
+				logger.Upstream().Debug("race TLS handshake failed", "host", host, "addr", remoteAddr, "sni", att.sni, "split", att.recordSplit, "error", err)
+				if isGFE {
+					RotateStickyGFEIP(gfeIPPool, att.ip)
+				}
 				errCh <- fmt.Errorf("remote handshake failed to %s (sni=%q): %w", remoteAddr, att.sni, err)
 				return
 			}
 
 			if !s.verifyServerCert(remoteConn, clientSNI, att.sni) {
 				_ = remoteConn.Close()
-				logger.Upstream().Debug("race cert rejected", "host", host, "addr", remoteAddr, "sni", att.sni)
+				logger.Upstream().Debug("race cert rejected", "host", host, "addr", remoteAddr, "sni", att.sni, "split", att.recordSplit)
 				errCh <- fmt.Errorf("upstream certificate rejected for %s (sni=%q)", remoteAddr, att.sni)
 				return
+			}
+
+			if isGFE {
+				RecordStickyGFELatency(att.ip, time.Since(start))
 			}
 
 			if !won.CompareAndSwap(false, true) {
@@ -219,20 +285,27 @@ func (s *ProxyServer) raceFallbackConnect(
 	}
 
 	fillSlots := func() {
-		for inFlight < raceMaxParallel {
+		// For GFE sticky mode, keep trying sequentially unless sticky failed so we don't flip geo-IP.
+		maxPar := raceMaxParallel
+		if isGFE {
+			maxPar = 1
+		}
+		for inFlight < maxPar {
 			if !startNext() {
 				break
 			}
 		}
 	}
 
-	// Start only the #1 candidate first so healthy preferred routes never
-	// spam extra empty-SNI handshakes (mitigates Fastly/GFW rate tarpits).
+	// Start only #1 first (lowest-latency sticky IP for GFE, preferred/APAC for GitHub).
 	startNext()
 
 	hedgeTimer := time.NewTimer(raceInitialHedgeDelay)
 	defer hedgeTimer.Stop()
 	hedgeCh := hedgeTimer.C
+	if isGFE {
+		hedgeCh = nil // Only rotate GFE IP on real failure (or /sorry/index)
+	}
 
 	var altTimer *time.Timer
 	var altCh <-chan time.Time
@@ -244,7 +317,6 @@ func (s *ProxyServer) raceFallbackConnect(
 
 	var lastErr error
 	for {
-		// Always check for an already-delivered winner before exiting on timeout.
 		select {
 		case w := <-winCh:
 			RecordWorkingRoute(host, w.ip, w.sni)
@@ -276,12 +348,11 @@ func (s *ProxyServer) raceFallbackConnect(
 		case err := <-errCh:
 			inFlight--
 			lastErr = err
-			if !hedged && nextPrimary < len(primary) {
-				// First candidate failed quickly; escalate immediately.
+			if !isGFE && !hedged && nextPrimary < len(primary) {
 				hedged = true
 				hedgeCh = nil
 			}
-			if hedged || altEnabled {
+			if hedged || altEnabled || isGFE {
 				fillSlots()
 			} else if inFlight == 0 {
 				startNext()

@@ -128,6 +128,15 @@ func SnirectExportDiagnostics(configJSON *C.char, caTrustStatus *C.char, appVers
 	))
 }
 
+//export SnirectRunFullDiagnostics
+func SnirectRunFullDiagnostics(caTrustStatus *C.char, appVersion *C.char, wkErrorsJSON *C.char) *C.char {
+	return C.CString(defaultEngine.runFullDiagnostics(
+		cToGoString(caTrustStatus),
+		cToGoString(appVersion),
+		cToGoString(wkErrorsJSON),
+	))
+}
+
 //export SnirectFreeString
 func SnirectFreeString(s *C.char) {
 	if s != nil {

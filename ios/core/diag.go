@@ -21,6 +21,22 @@ type iosDiagnosticExportOptions struct {
 	RecentLogs    []string `json:"recent_logs,omitempty"`
 }
 
+func (e *coreEngine) runFullDiagnostics(caTrustStatus, appVersion, wkErrorsJSON string) string {
+	var wkErrors []interface{}
+	if trimmed := strings.TrimSpace(wkErrorsJSON); trimmed != "" {
+		_ = json.Unmarshal([]byte(trimmed), &wkErrors)
+	}
+	e.mu.Lock()
+	ps := e.proxyServer
+	e.mu.Unlock()
+	report := ps.RunFullDiagnostics(context.Background(), strings.TrimSpace(caTrustStatus), strings.TrimSpace(appVersion), wkErrors)
+	raw, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return mobilebridge.MarshalJSON(map[string]interface{}{"ok": false, "error": err.Error()})
+	}
+	return string(raw)
+}
+
 func (e *coreEngine) probeDNS(configJSON string) string {
 	coreCfg, err := e.buildCoreConfig(configJSON)
 	return mobilebridge.ProbeDNSJSON(context.Background(), coreCfg, err, "", nil)

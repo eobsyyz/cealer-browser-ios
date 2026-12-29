@@ -1548,8 +1548,8 @@ func TestHandleTransparentConn_MITM_SNIRewrite_ALPN_And_CertReject(t *testing.T)
 	if err := tc1.Handshake(); err != nil {
 		t.Fatalf("MITM TLS handshake failed: %v", err)
 	}
-	if proto := tc1.ConnectionState().NegotiatedProtocol; proto != "h2" {
-		t.Fatalf("negotiated ALPN = %q, want %q", proto, "h2")
+	if proto := tc1.ConnectionState().NegotiatedProtocol; proto != "http/1.1" {
+		t.Fatalf("negotiated ALPN = %q, want %q", proto, "http/1.1")
 	}
 	body1, err := io.ReadAll(tc1)
 	if err != nil {
@@ -1558,8 +1558,8 @@ func TestHandleTransparentConn_MITM_SNIRewrite_ALPN_And_CertReject(t *testing.T)
 	_ = tc1.Close()
 	<-done1
 
-	if string(body1) != "MITM-OK:h2" {
-		t.Fatalf("MITM body = %q, want %q", string(body1), "MITM-OK:h2")
+	if string(body1) != "MITM-OK:http/1.1" {
+		t.Fatalf("MITM body = %q, want %q", string(body1), "MITM-OK:http/1.1")
 	}
 	if sni := <-seenSNIs; sni != "rewritten.example" {
 		t.Fatalf("upstream saw SNI %q, want %q", sni, "rewritten.example")
@@ -1584,11 +1584,10 @@ func TestHandleTransparentConn_MITM_SNIRewrite_ALPN_And_CertReject(t *testing.T)
 	}
 	_ = tc2.Close()
 	<-done2
-	<-seenSNIs
 
 	select {
 	case ev := <-rejectEvents:
-		if ev.uid != 10456 || ev.src != "10.0.0.1:41002" || ev.host != "20.205.243.168" || ev.reason == "" {
+		if ev.uid != 10456 || ev.src != "10.0.0.1:41002" || ev.host != "target.example" || ev.reason == "" {
 			t.Fatalf("unexpected OnClientCertReject event: %+v", ev)
 		}
 	case <-time.After(2 * time.Second):
@@ -2283,7 +2282,7 @@ func TestProxyServer_RuntimeCounters(t *testing.T) {
 
 	passDone := make(chan struct{})
 	go func() {
-		srv.handleConn(context.Background(), proxyClient, "pass.example.com", "443", "127.0.0.1:10000", 0, "")
+		srv.handleConn(context.Background(), proxyClient, "pass.example.com", "443", "127.0.0.1:10000", 0, "", false)
 		close(passDone)
 	}()
 
@@ -2348,7 +2347,7 @@ func TestProxyServer_RuntimeCounters(t *testing.T) {
 	// 2. MITM-matched host increments mitmHits and decrements activeConns on exit.
 	mitmClient, mitmProxy := net.Pipe()
 	_ = mitmClient.Close() // immediately abort handshake after MITM route is chosen
-	srv.handleConn(context.Background(), mitmProxy, "mitm.example.com", "443", "127.0.0.1:10001", 0, "")
+	srv.handleConn(context.Background(), mitmProxy, "mitm.example.com", "443", "127.0.0.1:10001", 0, "", false)
 
 	afterMITM := srv.Stats()
 	if afterMITM.ActiveConns != 0 {

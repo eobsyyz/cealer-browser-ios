@@ -1,0 +1,331 @@
+package proxy
+
+import (
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	diagVirtualHost        = "diag.cealer.local"
+	maxFailedHostEvents    = 256
+	failedHostWindow       = 60 * time.Second
+	maxGoogleLoginTraceLen = 20
+)
+
+// FailedHostRecord tracks a recent unmatched (DIRECT) or failed host within 60s.
+type FailedHostRecord struct {
+	Host   string `json:"host"`
+	Kind   string `json:"kind"` // "direct" or "failed"
+	Count  int    `json:"count"`
+	LastAt string `json:"last_at"`
+	Err    string `json:"err,omitempty"`
+}
+
+type failedHostEvent struct {
+	ts   time.Time
+	host string
+	kind string
+	err  string
+}
+
+// GoogleLoginTraceEntry records a Google/Gemini authentication hop.
+type GoogleLoginTraceEntry struct {
+	TS             string `json:"ts"`
+	Host           string `json:"host"`
+	Path           string `json:"path"`
+	Status         int    `json:"status"`
+	Location       string `json:"location,omitempty"`
+	SetCookieCount int    `json:"set_cookie_count"`
+	GFEIP          string `json:"gfe_ip,omitempty"`
+	Err            string `json:"err,omitempty"`
+}
+
+// HeaderCookieAudit summarizes Set-Cookie multi-value preservation and Alt-Svc stripping.
+type HeaderCookieAudit struct {
+	AltSvcStrippedCount       uint64 `json:"alt_svc_stripped_count"`
+	ResponsesWithSetCookie    uint64 `json:"responses_with_set_cookie"`
+	MultiSetCookieResponses   uint64 `json:"multi_set_cookie_responses"`
+	DiagCookiesProbeHeaderCnt int    `json:"diag_cookies_probe_header_count"`
+	DiagCookiesProbeOK        bool   `json:"diag_cookies_probe_ok"`
+	DiagCookiesProbeNote      string `json:"diag_cookies_probe_note,omitempty"`
+}
+
+// LocalMITMLeafInfo captures the leaf cert properties served for diag.cealer.local.
+type LocalMITMLeafInfo struct {
+	LeafValidDays  int    `json:"leaf_valid_days"`
+	HasSAN         bool   `json:"has_san"`
+	HasEKU         bool   `json:"has_eku"`
+	ChainLen       int    `json:"chain_len"`
+	NegotiatedALPN string `json:"negotiated_alpn"`
+	LastProbeAt    string `json:"last_probe_at,omitempty"`
+}
+
+var (
+	diagMu             sync.Mutex
+	failedEvents       []failedHostEvent
+	googleLoginTrace   []GoogleLoginTraceEntry
+	lastLocalMITMProbe LocalMITMLeafInfo
+
+	altSvcStrippedCount     atomic.Uint64
+	responsesWithSetCookie  atomic.Uint64
+	multiSetCookieResponses atomic.Uint64
+
+	// Sticky GFE IP state: pin one lowest-latency working GFE IP per session,
+	// rotating ONLY on dial/handshake failure or 302 -> /sorry/index.
+	stickyGFEMu     sync.Mutex
+	stickyGFEIP     string
+	stickyGFEIndex  int
+	stickyGFELatMap = make(map[string]time.Duration)
+)
+
+// RecordUnmatchedOrFailedHost records a host that took DIRECT (unmatched) or failed upstream.
+func RecordUnmatchedOrFailedHost(host, kind, errText string) {
+	h := normalizeFallbackHost(host)
+	if h == "" || h == diagVirtualHost {
+		return
+	}
+	now := time.Now()
+	diagMu.Lock()
+	failedEvents = append(failedEvents, failedHostEvent{
+		ts:   now,
+		host: h,
+		kind: kind,
+		err:  truncateDiag(errText, 140),
+	})
+	if len(failedEvents) > maxFailedHostEvents {
+		failedEvents = append([]failedHostEvent(nil), failedEvents[len(failedEvents)-maxFailedHostEvents:]...)
+	}
+	diagMu.Unlock()
+}
+
+// SnapshotUnmatchedOrFailedHosts returns the top 10 hosts in the last 60s.
+func SnapshotUnmatchedOrFailedHosts() []FailedHostRecord {
+	cutoff := time.Now().Add(-failedHostWindow)
+	type aggKey struct {
+		host string
+		kind string
+	}
+	agg := make(map[aggKey]*FailedHostRecord)
+	latest := make(map[aggKey]time.Time)
+
+	diagMu.Lock()
+	kept := failedEvents[:0]
+	for _, ev := range failedEvents {
+		if ev.ts.Before(cutoff) {
+			continue
+		}
+		kept = append(kept, ev)
+		k := aggKey{host: ev.host, kind: ev.kind}
+		rec, ok := agg[k]
+		if !ok {
+			rec = &FailedHostRecord{Host: ev.host, Kind: ev.kind}
+			agg[k] = rec
+		}
+		rec.Count++
+		if ev.ts.After(latest[k]) {
+			latest[k] = ev.ts
+			rec.LastAt = ev.ts.Format("15:04:05")
+			if ev.err != "" {
+				rec.Err = ev.err
+			}
+		}
+	}
+	failedEvents = kept
+	diagMu.Unlock()
+
+	out := make([]FailedHostRecord, 0, len(agg))
+	for _, rec := range agg {
+		out = append(out, *rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].LastAt > out[j].LastAt
+	})
+	if len(out) > 10 {
+		out = out[:10]
+	}
+	return out
+}
+
+func isGoogleLoginTraceTarget(host, path string) bool {
+	h := normalizeFallbackHost(host)
+	p := strings.ToLower(path)
+	switch {
+	case h == "accounts.google.com" || h == "accounts.youtube.com" || h == "gemini.google.com":
+		return true
+	case h == "myaccount.google.com" || h == "gds.google.com" || h == "ogs.google.com":
+		return true
+	case strings.HasSuffix(h, ".clients6.google.com") || h == "oauth2.googleapis.com":
+		return true
+	case strings.Contains(p, "/sorry/index") || strings.Contains(p, "/httpservice/retry/enablejs") || strings.Contains(p, "setsid") || strings.HasPrefix(p, "/url?"):
+		return true
+	default:
+		return false
+	}
+}
+
+// RecordGoogleLoginTrace appends a Google/Gemini auth or redirect event.
+func RecordGoogleLoginTrace(host, path string, status int, location string, setCookieCount int, gfeIP, errText string) {
+	if !isGoogleLoginTraceTarget(host, path) {
+		return
+	}
+	entry := GoogleLoginTraceEntry{
+		TS:             time.Now().Format("15:04:05"),
+		Host:           normalizeFallbackHost(host),
+		Path:           truncateDiag(path, 96),
+		Status:         status,
+		Location:       truncateDiag(location, 140),
+		SetCookieCount: setCookieCount,
+		GFEIP:          gfeIP,
+		Err:            truncateDiag(errText, 120),
+	}
+	diagMu.Lock()
+	googleLoginTrace = append(googleLoginTrace, entry)
+	if len(googleLoginTrace) > maxGoogleLoginTraceLen {
+		googleLoginTrace = append([]GoogleLoginTraceEntry(nil), googleLoginTrace[len(googleLoginTrace)-maxGoogleLoginTraceLen:]...)
+	}
+	diagMu.Unlock()
+}
+
+// SnapshotGoogleLoginTrace returns up to the last 20 Google login trace entries.
+func SnapshotGoogleLoginTrace() []GoogleLoginTraceEntry {
+	diagMu.Lock()
+	out := make([]GoogleLoginTraceEntry, len(googleLoginTrace))
+	copy(out, googleLoginTrace)
+	diagMu.Unlock()
+	return out
+}
+
+// RecordHeaderAudit updates Alt-Svc stripping and Set-Cookie counters.
+func RecordHeaderAudit(altSvcRemoved bool, setCookieCount int) {
+	if altSvcRemoved {
+		altSvcStrippedCount.Add(1)
+	}
+	if setCookieCount > 0 {
+		responsesWithSetCookie.Add(1)
+		if setCookieCount > 1 {
+			multiSetCookieResponses.Add(1)
+		}
+	}
+}
+
+// SnapshotHeaderAudit returns the current header/cookie audit counters.
+func SnapshotHeaderAudit() HeaderCookieAudit {
+	return HeaderCookieAudit{
+		AltSvcStrippedCount:     altSvcStrippedCount.Load(),
+		ResponsesWithSetCookie:  responsesWithSetCookie.Load(),
+		MultiSetCookieResponses: multiSetCookieResponses.Load(),
+	}
+}
+
+// RecordLocalMITMProbe stores the last diag.cealer.local certificate inspection.
+func RecordLocalMITMProbe(info LocalMITMLeafInfo) {
+	info.LastProbeAt = time.Now().Format("15:04:05")
+	diagMu.Lock()
+	lastLocalMITMProbe = info
+	diagMu.Unlock()
+}
+
+// SnapshotLocalMITMProbe returns the last recorded diag.cealer.local probe.
+func SnapshotLocalMITMProbe() LocalMITMLeafInfo {
+	diagMu.Lock()
+	out := lastLocalMITMProbe
+	diagMu.Unlock()
+	return out
+}
+
+// ClearDiagState resets diagnostic telemetry (used in tests and network changes).
+func ClearDiagState() {
+	diagMu.Lock()
+	failedEvents = nil
+	googleLoginTrace = nil
+	diagMu.Unlock()
+}
+
+// GetStickyGFEIP returns the currently pinned GFE IP from pool (defaults to pool[0]).
+func GetStickyGFEIP(pool []string) string {
+	if len(pool) == 0 {
+		return ""
+	}
+	stickyGFEMu.Lock()
+	defer stickyGFEMu.Unlock()
+	if stickyGFEIP != "" {
+		for _, ip := range pool {
+			if ip == stickyGFEIP {
+				return stickyGFEIP
+			}
+		}
+	}
+	stickyGFEIndex = 0
+	stickyGFEIP = pool[0]
+	return stickyGFEIP
+}
+
+// RecordStickyGFELatency updates the pinned GFE IP when a lower-latency IP is
+// measured (or initializes it if none is pinned yet).
+func RecordStickyGFELatency(ip string, rtt time.Duration) {
+	if ip == "" {
+		return
+	}
+	stickyGFEMu.Lock()
+	defer stickyGFEMu.Unlock()
+	if prev, ok := stickyGFELatMap[ip]; !ok || rtt < prev {
+		stickyGFELatMap[ip] = rtt
+	}
+	if stickyGFEIP == "" {
+		stickyGFEIP = ip
+		return
+	}
+	if curLat, ok := stickyGFELatMap[stickyGFEIP]; !ok || rtt < curLat {
+		stickyGFEIP = ip
+	}
+}
+
+// RotateStickyGFEIP switches the pinned GFE IP to the next IP in pool after a
+// connection failure or a 302 -> /sorry/index redirect.
+func RotateStickyGFEIP(pool []string, failedIP string) string {
+	if len(pool) == 0 {
+		return ""
+	}
+	stickyGFEMu.Lock()
+	defer stickyGFEMu.Unlock()
+	if len(pool) == 1 {
+		stickyGFEIP = pool[0]
+		return stickyGFEIP
+	}
+	curIdx := stickyGFEIndex % len(pool)
+	if failedIP != "" {
+		for i, ip := range pool {
+			if ip == failedIP {
+				curIdx = i
+				break
+			}
+		}
+	}
+	nextIdx := (curIdx + 1) % len(pool)
+	stickyGFEIndex = nextIdx
+	stickyGFEIP = pool[nextIdx]
+	return stickyGFEIP
+}
+
+// ResetStickyGFEIP clears the pinned GFE IP (e.g. on network change).
+func ResetStickyGFEIP() {
+	stickyGFEMu.Lock()
+	stickyGFEIP = ""
+	stickyGFEIndex = 0
+	clear(stickyGFELatMap)
+	stickyGFEMu.Unlock()
+}
+
+func truncateDiag(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}

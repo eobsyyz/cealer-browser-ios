@@ -11,40 +11,96 @@ type ipFallbackPool struct {
 	ips   []string
 }
 
+func isGitHubPrimaryHost(h string) bool {
+	h = normalizeFallbackHost(h)
+	switch h {
+	case "github.com", "www.github.com", "api.github.com", "gist.github.com",
+		"codeload.github.com", "uploads.github.com", "upload.github.com",
+		"collector.github.com", "alive.github.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGFEHost(h string) bool {
+	h = normalizeFallbackHost(h)
+	return h == "google.com" || strings.HasSuffix(h, ".google.com") ||
+		h == "google.com.hk" || strings.HasSuffix(h, ".google.com.hk") ||
+		h == "google.co.jp" || strings.HasSuffix(h, ".google.co.jp") ||
+		h == "google.com.tw" || strings.HasSuffix(h, ".google.com.tw") ||
+		h == "google.com.sg" || strings.HasSuffix(h, ".google.com.sg") ||
+		h == "google.co.uk" || strings.HasSuffix(h, ".google.co.uk") ||
+		h == "google.co.kr" || strings.HasSuffix(h, ".google.co.kr") ||
+		h == "google.co.in" || strings.HasSuffix(h, ".google.co.in") ||
+		h == "google.com.au" || strings.HasSuffix(h, ".google.com.au") ||
+		h == "google.com.br" || strings.HasSuffix(h, ".google.com.br") ||
+		h == "google.ca" || strings.HasSuffix(h, ".google.ca") ||
+		h == "google.de" || strings.HasSuffix(h, ".google.de") ||
+		h == "google.fr" || strings.HasSuffix(h, ".google.fr") ||
+		h == "google.it" || strings.HasSuffix(h, ".google.it") ||
+		h == "google.es" || strings.HasSuffix(h, ".google.es") ||
+		h == "google.nl" || strings.HasSuffix(h, ".google.nl") ||
+		h == "withgoogle.com" || strings.HasSuffix(h, ".withgoogle.com") ||
+		h == "gvt1.com" || strings.HasSuffix(h, ".gvt1.com") ||
+		h == "gvt2.com" || strings.HasSuffix(h, ".gvt2.com") ||
+		h == "gvt3.com" || strings.HasSuffix(h, ".gvt3.com") ||
+		h == "g.co" || strings.HasSuffix(h, ".g.co") ||
+		h == "goo.gl" || strings.HasSuffix(h, ".goo.gl") ||
+		h == "recaptcha.net" || strings.HasSuffix(h, ".recaptcha.net") ||
+		h == "gstatic.com" || strings.HasSuffix(h, ".gstatic.com") ||
+		h == "googleapis.com" || strings.HasSuffix(h, ".googleapis.com") ||
+		h == "googleusercontent.com" || strings.HasSuffix(h, ".googleusercontent.com") ||
+		h == "youtube.com" || strings.HasSuffix(h, ".youtube.com") ||
+		h == "youtu.be" || strings.HasSuffix(h, ".youtu.be") ||
+		h == "ggpht.com" || strings.HasSuffix(h, ".ggpht.com") ||
+		h == "ytimg.com" || strings.HasSuffix(h, ".ytimg.com") ||
+		h == "blogger.com" || strings.HasSuffix(h, ".blogger.com") ||
+		h == "android.com" || strings.HasSuffix(h, ".android.com")
+}
+
+// gfeIPPool is the ordered Google Front End IP list used by Sticky GFE routing.
+var gfeIPPool = []string{
+	"64.233.160.142",
+	"66.102.1.84",
+	"66.102.1.117",
+	"66.102.1.200",
+	"66.102.1.81",
+	"64.233.168.107",
+}
+
 var fallbackPools = []ipFallbackPool{
 	{
 		match: func(h string) bool {
-			return h == "github.com" || h == "www.github.com"
+			return h == "github.com" || h == "www.github.com" || h == "gist.github.com"
 		},
-		// Interleaved GitHub direct (140.82.x) and Azure edges (20.x) so the
-		// first concurrent racing wave hits multiple ASNs/regions at once.
-		// Refreshed from ittuann/GitHub-IP-hosts (2026-12-28).
+		// Prioritize APAC Anycast (SG/JP) then GitHub direct 140.82.x for real SNI + TLSRecordSplitConn.
 		ips: []string{
-			"140.82.114.3",
 			"20.205.243.166",
-			"140.82.121.4",
 			"20.27.177.113",
+			"20.200.245.247",
+			"140.82.114.3",
+			"140.82.121.4",
 			"140.82.113.4",
 			"140.82.114.4",
 			"140.82.112.4",
-			"140.82.121.3",
 		},
 	},
 	{
-		match: func(h string) bool { return h == "api.github.com" },
+		match: func(h string) bool { return h == "api.github.com" || h == "uploads.github.com" },
 		ips: []string{
-			"140.82.113.5",
 			"20.205.243.168",
+			"140.82.113.5",
 			"140.82.114.6",
 			"140.82.121.6",
 			"140.82.113.6",
 		},
 	},
 	{
-		match: func(h string) bool { return h == "codeload.github.com" },
+		match: func(h string) bool { return h == "codeload.github.com" || h == "upload.github.com" },
 		ips: []string{
-			"140.82.114.10",
 			"20.205.243.165",
+			"140.82.114.10",
 			"4.249.131.168",
 			"140.82.121.10",
 			"140.82.113.10",
@@ -79,6 +135,7 @@ var fallbackPools = []ipFallbackPool{
 		match: func(h string) bool {
 			return h == "githubassets.com" || strings.HasSuffix(h, ".githubassets.com") || h == "docs.github.com"
 		},
+		// Fastly assets nodes serving SAN *.githubassets.com on empty SNI.
 		ips: []string{
 			"185.199.108.215",
 			"185.199.109.215",
@@ -95,7 +152,12 @@ var fallbackPools = []ipFallbackPool{
 			return h == "githubusercontent.com" || strings.HasSuffix(h, ".githubusercontent.com") ||
 				h == "github.io" || strings.HasSuffix(h, ".github.io")
 		},
+		// Fastly Anycast 185.199.108-111.153 first (plus .133 backups); SANs cover *.githubusercontent.com & *.github.io.
 		ips: []string{
+			"185.199.108.153",
+			"185.199.109.153",
+			"185.199.110.153",
+			"185.199.111.153",
 			"185.199.108.133",
 			"185.199.109.133",
 			"185.199.110.133",
@@ -103,44 +165,8 @@ var fallbackPools = []ipFallbackPool{
 		},
 	},
 	{
-		match: func(h string) bool {
-			return h == "google.com" || strings.HasSuffix(h, ".google.com") ||
-				h == "google.com.hk" || strings.HasSuffix(h, ".google.com.hk") ||
-				h == "google.co.jp" || strings.HasSuffix(h, ".google.co.jp") ||
-				h == "google.com.tw" || strings.HasSuffix(h, ".google.com.tw") ||
-				h == "google.com.sg" || strings.HasSuffix(h, ".google.com.sg") ||
-				h == "google.co.uk" || strings.HasSuffix(h, ".google.co.uk") ||
-				h == "google.co.kr" || strings.HasSuffix(h, ".google.co.kr") ||
-				h == "google.co.in" || strings.HasSuffix(h, ".google.co.in") ||
-				h == "google.com.au" || strings.HasSuffix(h, ".google.com.au") ||
-				h == "google.com.br" || strings.HasSuffix(h, ".google.com.br") ||
-				h == "google.ca" || strings.HasSuffix(h, ".google.ca") ||
-				h == "google.de" || strings.HasSuffix(h, ".google.de") ||
-				h == "google.fr" || strings.HasSuffix(h, ".google.fr") ||
-				h == "google.it" || strings.HasSuffix(h, ".google.it") ||
-				h == "google.es" || strings.HasSuffix(h, ".google.es") ||
-				h == "google.nl" || strings.HasSuffix(h, ".google.nl") ||
-				h == "g.co" || strings.HasSuffix(h, ".g.co") ||
-				h == "goo.gl" || strings.HasSuffix(h, ".goo.gl") ||
-				h == "recaptcha.net" || strings.HasSuffix(h, ".recaptcha.net") ||
-				h == "gstatic.com" || strings.HasSuffix(h, ".gstatic.com") ||
-				h == "googleapis.com" || strings.HasSuffix(h, ".googleapis.com") ||
-				h == "googleusercontent.com" || strings.HasSuffix(h, ".googleusercontent.com") ||
-				h == "youtube.com" || strings.HasSuffix(h, ".youtube.com") ||
-				h == "youtu.be" || strings.HasSuffix(h, ".youtu.be") ||
-				h == "ggpht.com" || strings.HasSuffix(h, ".ggpht.com") ||
-				h == "ytimg.com" || strings.HasSuffix(h, ".ytimg.com") ||
-				h == "blogger.com" || strings.HasSuffix(h, ".blogger.com") ||
-				h == "android.com" || strings.HasSuffix(h, ".android.com")
-		},
-		ips: []string{
-			"64.233.160.142",
-			"66.102.1.84",
-			"66.102.1.117",
-			"66.102.1.200",
-			"66.102.1.81",
-			"64.233.168.107",
-		},
+		match: isGFEHost,
+		ips:   gfeIPPool,
 	},
 	{
 		match: func(h string) bool {

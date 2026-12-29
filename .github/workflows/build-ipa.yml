@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag to stamp into the IPA (e.g. v1.3.0)"
+        description: "Version tag to stamp into the IPA (e.g. v1.4.0)"
         type: string
         required: false
-        default: "v1.3.0"
+        default: "v1.4.0"
 
 concurrency:
   group: build-ipa-${{ github.ref }}
@@ -62,7 +62,7 @@ jobs:
 
       - name: Build and package IPA
         env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.3.0' }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.4.0' }}
         run: |
           rm -rf dist
           ./scripts/package_ipa.sh "$TAG"
@@ -87,19 +87,23 @@ jobs:
             **无 VPN 权限（No NetworkExtension / No AppGroup），免费 Apple ID 可直接用 Sideloadly 自签安装！**
 
             #### 本次更新
-            - **GitHub 加速升级（借鉴 Watt Toolkit / FastGithub / github-no-sni-proxy）**：
-              - 同步 `ittuann/GitHub-IP-hosts`（2026-12-28）最新实测可用节点，交错排列 GitHub 直连（`140.82.x`）与 Azure 节点（`20.x`）。
-              - 新增 `alive.github.com`、`collector.github.com`（固定验证 `*.github.com` 证书的 `.114.26`）、`githubstatus.com`、`docs.github.com` 备用 IP 池。
-              - 将原本串行 3s 尝试升级为 **Happy-Eyeballs 并发多 IP 竞速 + 双模式 SNI 自动回退**（空 SNI 优先，350ms 未响应或快速失败立即并发探测备用 IP，1.5s 未成功自动回退真实 SNI），并缓存最快 `(IP, SNI)` 组合。
-              - 内置备用池域名不再先阻塞等待 5s DoH，最多等待 600ms 即启动竞速。
-              - `Cealing-Host.json` 自动同步同样支持双模式 SNI 回退。
-            - **Google 搜索跳转 & Gemini 登录增强**：
-              - 补齐桌面版 `#*google*` 对应的常见 Google 国家域名及辅助域名（`google.co.jp` / `google.com.tw` / `google.com.sg` / `google.co.uk` / `google.de` / `google.fr` / `google.ca` / `google.com.au` / `google.co.kr` / `google.com.br` / `google.it` / `google.es` / `google.nl` / `google.co.in` / `g.co` / `goo.gl` / `recaptcha.net`），统一走 6 IP GFE 竞速池 + `g.cn`。
-              - 修复搜索词特殊字符编码（`&`, `+`, `=`, `?`, `#`, `/`），避免 Google 搜索 URL 截断。
-              - 拦截 `intent://` 等非网页 App 跳转协议，避免触发 `-1002` 清空当前页；OAuth 弹窗继承 `preferredContentMode`。
-            - **报错与 TLS 诊断大幅增强**：
-              - 修复失败页 `about:blank` 覆盖地址栏与标签 URL 的问题。
-              - 失败页直接显示真实失败 URL、错误码、Root CA 信任状态及最近 12 行 Go 代理日志，方便截图秒级定位。
-              - Leaf 证书补齐 RFC 5280 `BasicConstraintsValid: true, IsCA: false`（不改变 Root CA，无需重装描述文件）。
+            1. **彻底解耦 WKWebView `-1200` 与上游连接错误**：
+               - MITM 流程改为收到 `CONNECT` → `200` 后**先完成本地客户端 TLS 握手**（`NextProtos` 锁定 `["http/1.1"]`），再连接上游；上游失败直接返回标准 `HTTP/1.1 502 Bad Gateway`（附真实错误文本）。
+               - 叶证书有效期设为 180 天（`< 398` 天），附带 `[leafDER, rootCADER]` 与完整 `SAN` / `EKU` / `BasicConstraints`。
+               - 所有 MITM 响应强制剔除 `Alt-Svc`，并逐条 `Add` 拷贝响应头（完整保留多条 `Set-Cookie`）。
+               - Swift `createWebViewWith` 直接复用传入 `configuration` 并绑定相同 delegate；`didReceive challenge` 使用 `SecTrustSetAnchorCertificatesOnly(false)`。
+            2. **GitHub 传输策略升级（TLS Record Split）**：
+               - 新增 `TLSRecordSplitConn`：启用 `TCP_NODELAY`，将首次 TLS ClientHello 在 SNI 字段中间拆分为 2 个合法 TLS Handshake Record（间隔 2ms）。
+               - 主站组（`github.com` / `api.github.com` / `gist.github.com` / `codeload.github.com` / `uploads.github.com` / `collector.github.com`）：优先亚太 Anycast（`20.205.243.166`, `20.27.177.113`, `20.200.245.247`）+ `140.82.x`，走**真实 SNI + Record Split** 并禁用上游 H2。
+               - Fastly 静态资源组（`github.githubassets.com`、`*.githubusercontent.com`）：独立 Fastly Anycast 池 + 空 SNI。
+            3. **补齐 Google / Gemini 登录域名 & GFE Sticky IP**：
+               - 新增 `accounts.youtube.com`、`*.clients6.google.com`、`clients1~6.google.com`、`ogs.google.com`、`play.google.com`、`myaccount.google.com`、`gds.google.com`、`apis.google.com`、`content.googleapis.com`、`*.withgoogle.com`、`gvt1~3.com`、`*.ggpht.com`、`*.recaptcha.net`。
+               - GFE 启用会话级 **Sticky IP**（仅在连接失败或 `302 -> /sorry/index` 时轮换）并禁用上游 HTTP/2（防 `421 Misdirected Request`）。
+            4. **WKWebView Safari UA & 跳转防护**：
+               - 设置 `applicationNameForUserAgent = "Version/18.0 Safari/605.1.15"`（保留 `customUserAgent = nil` 与 `.desktop`）。
+               - `decidePolicyFor` 拦截非 `http`/`https`/`about`/`data`/`blob` scheme。
+            5. **内置「一键诊断（5 秒定位）」**：
+               - 内置本地虚拟域名 `diag.cealer.local`（`/ping` 与双 `Set-Cookie` `/cookies`）。
+               - 一键输出并复制全部 7 项诊断字段：`local_mitm_probe`、`github_transport_matrix`、`gfe_endpoint_health`、`unmatched_or_failed_hosts`、`header_cookie_audit`、`google_login_trace`、`wkwebview_errors`。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

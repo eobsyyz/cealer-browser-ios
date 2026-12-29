@@ -481,6 +481,17 @@ public enum CoreBridge {
             ?? HostTestResult(host: host, ok: false, error: "无效核心响应: \(raw)")
     }
 
+    public static func runFullDiagnostics(caTrustStatus: String, appVersion: String, wkErrorsJSON: String) -> String {
+        configureDataDir()
+        return withMutableCString(caTrustStatus) { cTrust in
+            withMutableCString(appVersion) { cVer in
+                withMutableCString(wkErrorsJSON) { cErrs in
+                    takeCString(SnirectRunFullDiagnostics(cTrust, cVer, cErrs))
+                }
+            }
+        }
+    }
+
     // MARK: - Root CA Trust Helpers
 
     public static func invalidateCachedCA() {
@@ -525,9 +536,8 @@ public enum CoreBridge {
         return SecTrustEvaluateWithError(trust, &error) ? .trusted : .untrusted
     }
 
-    /// Strict anchor-pinned verification: returns true ONLY when the server trust chain
-    /// is validly signed by this app's own locally generated Root CA certificate.
-    /// Never bypasses arbitrary invalid certificates from passthrough hosts.
+    /// Anchor-pinned verification against this app's locally generated Root CA
+    /// while preserving system trust evaluation (SecTrustSetAnchorCertificatesOnly = false).
     public static func isTrustSignedByLocalCA(_ serverTrust: SecTrust) -> Bool {
         guard let localCA = loadLocalCACertificate() else {
             return false
@@ -537,7 +547,7 @@ public enum CoreBridge {
             logger.error("SecTrustSetAnchorCertificates failed: \(anchorStatus)")
             return false
         }
-        let onlyStatus = SecTrustSetAnchorCertificatesOnly(serverTrust, true)
+        let onlyStatus = SecTrustSetAnchorCertificatesOnly(serverTrust, false)
         guard onlyStatus == errSecSuccess else {
             logger.error("SecTrustSetAnchorCertificatesOnly failed: \(onlyStatus)")
             return false

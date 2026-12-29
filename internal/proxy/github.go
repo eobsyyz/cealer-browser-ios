@@ -268,7 +268,7 @@ func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr st
 			return
 		}
 		isUpgrade := resp.StatusCode == http.StatusSwitchingProtocols
-		err = resp.Write(idleClient)
+		err = writeHTTPResponsePreserveMulti(idleClient, resp)
 		_ = resp.Body.Close()
 		if err != nil {
 			return

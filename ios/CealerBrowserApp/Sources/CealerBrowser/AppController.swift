@@ -27,6 +27,14 @@ struct BrowserTab: Identifiable, Equatable {
     }
 }
 
+struct WKWebViewErrorRecord: Codable, Equatable, Sendable {
+    let ts: String
+    let url: String
+    let domain: String
+    let code: Int
+    let message: String
+}
+
 @MainActor
 final class AppController: ObservableObject {
     @Published var settings: BrowserSettings = BrowserSettings.load()
@@ -42,6 +50,9 @@ final class AppController: ObservableObject {
     @Published var logsText: String = ""
     @Published var isTestingHost: Bool = false
     @Published var hostTestResult: HostTestResult?
+    @Published var isRunningFullDiag: Bool = false
+    @Published var fullDiagReport: String = ""
+    @Published var wkWebViewErrors: [WKWebViewErrorRecord] = []
 
     @Published var tabs: [BrowserTab] = [BrowserTab()]
     @Published var activeTabID: UUID
@@ -388,6 +399,64 @@ final class AppController: ObservableObject {
         isTestingHost = false
     }
 
+    func recordWKWebViewError(url: String, domain: String, code: Int, message: String) {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        let rec = WKWebViewErrorRecord(
+            ts: fmt.string(from: Date()),
+            url: url,
+            domain: domain,
+            code: code,
+            message: message
+        )
+        wkWebViewErrors.append(rec)
+        if wkWebViewErrors.count > 10 {
+            wkWebViewErrors = Array(wkWebViewErrors.suffix(10))
+        }
+    }
+
+    func runFullDiagnostics() async {
+        guard !isRunningFullDiag else { return }
+        isRunningFullDiag = true
+        defer { isRunningFullDiag = false }
+
+        if proxyPort > 0 {
+            configureSharedWebDataStoreProxy(port: proxyPort)
+        }
+
+        // Run real WKWebView probe against https://diag.cealer.local/ping so local_mitm_probe
+        // tests the exact WKWebView TLS / SecTrust / didReceive challenge path.
+        let probeErr = await LocalMITMProbeRunner.shared.runPing()
+        if let probeErr {
+            recordWKWebViewError(
+                url: "https://diag.cealer.local/ping",
+                domain: probeErr.domain,
+                code: probeErr.code,
+                message: probeErr.localizedDescription
+            )
+        }
+
+        let trustStatus = caTrustStatus.displayName
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
+        let wkErrorsJSON: String
+        if let data = try? JSONEncoder().encode(wkWebViewErrors),
+           let s = String(data: data, encoding: .utf8)
+        {
+            wkErrorsJSON = s
+        } else {
+            wkErrorsJSON = "[]"
+        }
+
+        let report = await Task.detached(priority: .userInitiated) {
+            CoreBridge.runFullDiagnostics(
+                caTrustStatus: trustStatus,
+                appVersion: version,
+                wkErrorsJSON: wkErrorsJSON
+            )
+        }.value
+        fullDiagReport = report
+    }
+
     func clearWebsiteData() {
         let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
         WKWebsiteDataStore.default().removeData(ofTypes: dataTypes, modifiedSince: .distantPast) {
@@ -535,5 +604,76 @@ final class AppController: ObservableObject {
             return settings.searchEngine.searchURL(for: s)
         }
         return "https://" + s
+    }
+}
+
+@MainActor
+private final class LocalMITMProbeRunner: NSObject, WKNavigationDelegate {
+    static let shared = LocalMITMProbeRunner()
+
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<NSError?, Never>?
+    private var timeoutTask: Task<Void, Never>?
+
+    func runPing() async -> NSError? {
+        guard let url = URL(string: "https://diag.cealer.local/ping") else {
+            return nil
+        }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = WKWebsiteDataStore.default()
+        config.applicationNameForUserAgent = "Version/18.0 Safari/605.1.15"
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.navigationDelegate = self
+        self.webView = wv
+
+        return await withCheckedContinuation { cont in
+            self.continuation = cont
+            self.timeoutTask?.cancel()
+            self.timeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                self?.finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, userInfo: [NSLocalizedDescriptionKey: "diag.cealer.local/ping timed out"]))
+            }
+            wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4))
+        }
+    }
+
+    private func finish(error: NSError?) {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        let cont = continuation
+        continuation = nil
+        webView?.stopLoading()
+        webView = nil
+        cont?.resume(returning: error)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let serverTrust = challenge.protectionSpace.serverTrust
+        else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        if CoreBridge.isTrustSignedByLocalCA(serverTrust) {
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        finish(error: nil)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        finish(error: error as NSError)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        finish(error: error as NSError)
     }
 }

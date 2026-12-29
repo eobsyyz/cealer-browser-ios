@@ -332,6 +332,7 @@ func (s *ProxyServer) OnNetworkChange() {
 	s.resetDialEpoch()
 	s.closeHijackedConns()
 	ClearPreferredIPs()
+	ResetStickyGFEIP()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -800,7 +801,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		src = r.Header.Get("X-Snirect-Src")
 	}
 
-	s.handleConn(r.Context(), clientConn, host, port, r.RemoteAddr, uid, src)
+	s.handleConn(r.Context(), clientConn, host, port, r.RemoteAddr, uid, src, true)
 }
 
 // HandleTransparentConn handles an in-process raw TCP connection (such as a
@@ -840,13 +841,14 @@ func (s *ProxyServer) HandleTransparentConn(clientConn net.Conn, dstHost, dstPor
 		clientAddr = clientConn.RemoteAddr().String()
 	}
 
-	s.handleConn(ctx, clientConn, dstHost, dstPort, clientAddr, uid, src)
+	s.handleConn(ctx, clientConn, dstHost, dstPort, clientAddr, uid, src, false)
 }
 
-// handleConn runs the shared post-hijack SNI peeking, MITM/ALPN, site-hook,
-// and direct-tunnel pipeline for both HTTP CONNECT and in-process transparent
-// connections. It always closes clientConn before returning.
-func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host, port, clientAddr string, uid int, src string) {
+// handleConn runs the shared post-hijack SNI peeking, client-first MITM TLS
+// handshake (NextProtos locked to ["http/1.1"]), diag.cealer.local virtual
+// host, upstream dial (returning HTTP 502 Bad Gateway on failure), and
+// HTTP/1.1 forwarding pipeline. It always closes clientConn before returning.
+func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host, port, clientAddr string, uid int, src string, isHTTPConnect bool) {
 	s.activeConns.Add(1)
 	defer s.activeConns.Add(-1)
 
@@ -854,6 +856,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 	//    bare address, so the hostname rules are keyed on the ClientHello SNI:
 	//    peek it first and route by it. The replay conn keeps the stream
 	//    intact whichever branch runs.
+	effectiveHost := host
 	if net.ParseIP(host) != nil && port == "443" {
 		_ = clientConn.SetReadDeadline(time.Now().Add(s.dialTimeout()))
 		replay, sni, perr := peekClientHelloSNI(clientConn)
@@ -865,158 +868,128 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 				clientConn.Close()
 				return
 			}
-			// Not a TLS ClientHello — splice through untouched (desktop
-			// direct-tunnel semantics for rule-less hosts).
 			s.passthroughHits.Add(1)
+			RecordUnmatchedOrFailedHost(host, "direct", "")
 			s.directTunnel(ctx, replay, host, port)
 			return
 		}
 		if !s.shouldIntercept(sni, port) {
 			s.passthroughHits.Add(1)
+			RecordUnmatchedOrFailedHost(sni, "direct", "")
 			s.directTunnel(ctx, replay, host, port)
 			return
 		}
+		effectiveHost = sni
 	} else if !s.shouldIntercept(host, port) {
 		s.passthroughHits.Add(1)
+		RecordUnmatchedOrFailedHost(host, "direct", "")
 		s.directTunnel(ctx, clientConn, host, port)
 		return
 	}
 
 	s.mitmHits.Add(1)
 
-	// 4. MITM with ALPN coordination. The client- and upstream-side TLS
-	// handshakes run back-to-back inside GetConfigForClient so that the ALPN
-	// protocol we advertise to the client is whatever the upstream actually
-	// negotiated. A blind byte tunnel is only transparent when both ends agree
-	// on the application protocol (h2 on both sides, or http/1.1 on both);
-	// otherwise the client expects an HTTP/2 SETTINGS frame and receives
-	// HTTP/1.1 text (curl error 16).
-	var remoteConn *tls.Conn
-	var matchedHook tunnelHook
-	// servedCert flips once GetConfigForClient has returned successfully: from
-	// that point our leaf certificate is on the wire to the client. A
-	// handshake abort after this is the client rejecting our cert (pinning),
-	// not a broken upstream.
-	servedCert := false
+	// 4. Complete the LOCAL client MITM TLS handshake FIRST with NextProtos
+	// explicitly locked to ["http/1.1"]. Never dial upstream before the client
+	// TLS handshake completes, so upstream failures return HTTP/1.1 502 Bad
+	// Gateway instead of triggering NSURLErrorSecureConnectionFailed (-1200).
 	ticketKeys := s.sessionTicketKeys()
-
 	clientTLS := &tls.Config{
-		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			clientSNI := hello.ServerName
-			if clientSNI == "" {
-				clientSNI = host
+		NextProtos: []string{"http/1.1"},
+		GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if h.ServerName == "" {
+				h.ServerName = effectiveHost
 			}
-			targetSNI := s.determineSNI(host, clientSNI)
-
-			// Offer the upstream exactly the protocols the client offered, so
-			// the upstream's choice is necessarily something the client can
-			// also speak. Site hooks may pin their own offer.
-			matchedHook = tunnelHookFor(host, clientSNI)
-			offer := upstreamALPNOffer(hello.SupportedProtos, host, clientSNI)
-			rc, effectiveSNI, alreadyVerified, err := s.connectToRemoteVerified(ctx, host, port, clientAddr, clientSNI, targetSNI, offer)
-			if err != nil {
-				return nil, err // connectToRemoteVerified already logged (DNS/dial/handshake)
-			}
-
-			if !alreadyVerified && !s.verifyServerCert(rc, clientSNI, effectiveSNI) {
-				state := rc.ConnectionState()
-				var certInfo string
-				if len(state.PeerCertificates) > 0 {
-					cert := state.PeerCertificates[0]
-					if len(cert.DNSNames) > 0 {
-						certInfo = fmt.Sprintf("server cert domains: %v", cert.DNSNames)
-					} else {
-						certInfo = fmt.Sprintf("server cert subject: %s", cert.Subject.CommonName)
-					}
-				} else {
-					certInfo = "no certificates provided by server"
-				}
-				logger.Upstream().Warn("upstream certificate rejected", "host", host, "target_sni", effectiveSNI, "cert_info", certInfo)
-				rc.Close()
-				return nil, errors.New("upstream certificate rejected")
-			}
-
-			remoteConn = rc
-			chosen := pickALPN(remoteConn.ConnectionState().NegotiatedProtocol)
-
-			// The upstream is verified and our leaf cert is about to go out
-			// with the ServerHello: from here, a handshake abort is the
-			// client's doing.
-			servedCert = true
-
-			// Per-connection config: selects the leaf cert (with SNI fallback
-			// to the CONNECT host) and pins the advertised ALPN to the
-			// upstream's negotiated protocol, guaranteeing both sides match.
-			perConnCfg := &tls.Config{
-				GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
-					if h.ServerName == "" {
-						h.ServerName = host
-					}
-					return s.CA.GetCertificate(h)
-				},
-				NextProtos: []string{chosen},
-			}
-			if len(ticketKeys) > 0 {
-				perConnCfg.SetSessionTicketKeys(ticketKeys)
-			}
-			return perConnCfg, nil
+			return s.CA.GetCertificate(h)
 		},
 	}
 	if len(ticketKeys) > 0 {
 		clientTLS.SetSessionTicketKeys(ticketKeys)
 	}
 
-	// 5. Drive the client-side handshake. The callback above performs the
-	// upstream connect + cert verification; on its failure the handshake
-	// aborts and we clean up any half-opened upstream connection.
 	tlsClientConn := tls.Server(clientConn, clientTLS)
-	hsTimeout := s.dialTimeout()
-	if s.dialOutboundOverride == nil && port == "443" {
-		if n := len(FallbackIPsForHost(host, "")); n > 0 {
-			budget := time.Duration(n) * 3 * time.Second
-			if budget > 25*time.Second {
-				budget = 25 * time.Second
-			}
-			if budget > hsTimeout {
-				hsTimeout = budget
-			}
-		}
+	clientHSTimeout := s.dialTimeout()
+	if clientHSTimeout > 15*time.Second {
+		clientHSTimeout = 15 * time.Second
 	}
-	hsCtx, hsCancel := context.WithTimeout(ctx, hsTimeout)
+	hsCtx, hsCancel := context.WithTimeout(ctx, clientHSTimeout)
 	err := tlsClientConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
-		// A pinned client rejects our leaf cert and hangs up (EOF/ECONNRESET/EPIPE),
-		// or the upstream resolved to a sinkholed unspecified IP (0.0.0.0 / ::).
-		// Downgrade these expected aborts to Debug; keep genuine TLS/config errors at Warn.
 		if errors.Is(err, errSinkholeIP) || isExpectedClientHandshakeAbort(err) {
-			logger.Client().Debug("client TLS handshake aborted", "host", host, "error", err)
+			logger.Client().Debug("client TLS handshake aborted", "host", effectiveHost, "error", err)
 		} else {
-			logger.Client().Warn("client TLS handshake failed", "host", host, "error", err)
+			logger.Client().Warn("client TLS handshake failed", "host", effectiveHost, "error", err)
 		}
-		if servedCert && s.OnClientCertReject != nil && (uid > 0 || src != "") {
-			// The upstream was ready and our cert was served: report the
-			// rejection so the mobile host can attribute and auto-exclude the
-			// pinning app (uid may still be 0 — the host retries resolution).
-			s.OnClientCertReject(uid, src, host, err.Error())
-		}
-		if remoteConn != nil {
-			remoteConn.Close()
+		if s.OnClientCertReject != nil && (uid > 0 || src != "") {
+			s.OnClientCertReject(uid, src, effectiveHost, err.Error())
 		}
 		clientConn.Close()
 		return
 	}
 
-	// 6. Site hooks (e.g. GitHub archive/codeload): serve the tunnel through
-	// their H1 intercept loop so the client never hits broken redirects.
-	// Everything else stays a plain pipe.
-	logger.Upstream().Debug("tls tunnel established", "host", host, "alpn", remoteConn.ConnectionState().NegotiatedProtocol)
 	clientSNI := tlsClientConn.ConnectionState().ServerName
 	if clientSNI == "" {
-		clientSNI = host
+		clientSNI = effectiveHost
 	}
-	if matchedHook != nil && matchedHook.interceptsH1() {
-		matchedHook.serveH1(s, tlsClientConn, remoteConn, clientSNI, clientAddr, ctx)
+
+	// 5. Built-in local diagnostic virtual host (never dials upstream).
+	if normalizeFallbackHost(host) == diagVirtualHost || normalizeFallbackHost(clientSNI) == diagVirtualHost {
+		s.serveDiagVirtualHost(tlsClientConn)
+		return
+	}
+
+	// 6. Now connect to upstream (HTTP/1.1 only — disables H2 on both GitHub
+	//    and GFE to prevent 421 Misdirected Request and cross-border stalls).
+	targetSNI := s.determineSNI(host, clientSNI)
+	matchedHook := tunnelHookFor(host, clientSNI)
+	offer := []string{"http/1.1"}
+
+	remoteConn, effectiveSNI, alreadyVerified, err := s.connectToRemoteVerified(ctx, host, port, clientAddr, clientSNI, targetSNI, offer)
+	if err != nil {
+		RecordUnmatchedOrFailedHost(clientSNI, "failed", err.Error())
+		if isGFEHost(clientSNI) {
+			RecordGoogleLoginTrace(clientSNI, "/", 0, "", 0, "", err.Error())
+		}
+		if isHTTPConnect {
+			writeMITMBadGateway(tlsClientConn, clientSNI, err)
+		}
+		_ = tlsClientConn.Close()
+		return
+	}
+
+	if !alreadyVerified && !s.verifyServerCert(remoteConn, clientSNI, effectiveSNI) {
+		state := remoteConn.ConnectionState()
+		var certInfo string
+		if len(state.PeerCertificates) > 0 {
+			cert := state.PeerCertificates[0]
+			if len(cert.DNSNames) > 0 {
+				certInfo = fmt.Sprintf("server cert domains: %v", cert.DNSNames)
+			} else {
+				certInfo = fmt.Sprintf("server cert subject: %s", cert.Subject.CommonName)
+			}
+		} else {
+			certInfo = "no certificates provided by server"
+		}
+		certErr := fmt.Errorf("upstream certificate rejected (%s)", certInfo)
+		logger.Upstream().Warn("upstream certificate rejected", "host", host, "target_sni", effectiveSNI, "cert_info", certInfo)
+		RecordUnmatchedOrFailedHost(clientSNI, "failed", certErr.Error())
+		_ = remoteConn.Close()
+		if isHTTPConnect {
+			writeMITMBadGateway(tlsClientConn, clientSNI, certErr)
+		}
+		_ = tlsClientConn.Close()
+		return
+	}
+
+	remoteIP := remoteIPFromConn(remoteConn)
+	logger.Upstream().Debug("tls tunnel established", "host", host, "remote_ip", remoteIP, "alpn", remoteConn.ConnectionState().NegotiatedProtocol)
+
+	// 7. Forward over HTTP/1.1 (strips Alt-Svc, preserves multi-value Set-Cookie
+	//    via Add, splices WebSocket 101, interns GitHub codeload redirects, traces
+	//    Google login hops & rotates Sticky GFE on /sorry/index).
+	if isHTTPConnect || (matchedHook != nil && matchedHook.interceptsH1()) {
+		s.serveMITMHTTP1(tlsClientConn, remoteConn, clientSNI, clientAddr, remoteIP, matchedHook, ctx)
 		return
 	}
 	s.tunnel(tlsClientConn, remoteConn)
@@ -1045,16 +1018,16 @@ func clientUID(r *http.Request) int {
 // shouldIntercept decides whether a CONNECT goes through the MITM pipeline or
 // a blind direct tunnel. Only hosts snirect actually processes get re-signed:
 // hosts with an SNI-rewrite rule, hosts whose per-host policy turns upstream
-// verification off (they only complete a handshake when MITM'd), and
-// hook-owned sites (which need the decrypted stream). Everything else passes
-// through untouched — the client finishes TLS with the real server and sees
-// the original certificate. The global check_hostname setting never widens
-// interception; it only governs how upstream certs are verified on hosts that
-// are MITM'd anyway (see verifyServerCert).
+// verification off (they only complete a handshake when MITM'd), hook-owned
+// sites (which need the decrypted stream), and the built-in diag.cealer.local
+// self-test virtual host.
 func (s *ProxyServer) shouldIntercept(host, port string) bool {
 	// Only intercept port 443
 	if port != "443" {
 		return false
+	}
+	if normalizeFallbackHost(host) == diagVirtualHost {
+		return true
 	}
 
 	if r := s.Rules(); r != nil {
