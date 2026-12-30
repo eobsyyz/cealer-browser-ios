@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -138,18 +139,41 @@ func verifyKey(cert *x509.Certificate, key interface{}) error {
 	return nil
 }
 
+func computeSPKIKeyID(pub interface{}) []byte {
+	if pub == nil {
+		return nil
+	}
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil || len(der) == 0 {
+		return nil
+	}
+	sum := sha256.Sum256(der)
+	out := make([]byte, 20)
+	copy(out, sum[:20])
+	return out
+}
+
+func randomPositiveSerial128() (*big.Int, error) {
+	limit := new(big.Int).Lsh(big.NewInt(1), 127)
+	n, err := rand.Int(rand.Reader, limit)
+	if err != nil {
+		return nil, err
+	}
+	return n.Add(n, big.NewInt(1)), nil
+}
+
 func (cm *CertificateManager) generateCA() error {
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return err
 	}
 
-	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
-	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
+	serialNumber, err := randomPositiveSerial128()
 	if err != nil {
 		return err
 	}
 
+	skid := computeSPKIKeyID(&priv.PublicKey)
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
@@ -161,6 +185,7 @@ func (cm *CertificateManager) generateCA() error {
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
+		SubjectKeyId:          skid,
 	}
 
 	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
@@ -216,32 +241,70 @@ func (cm *CertificateManager) saveCA(certPath, keyPath string) error {
 	return nil
 }
 
-// SignLeafCert signs a new leaf certificate for the given hosts.
+// SignLeafCert signs a new leaf certificate for the given hosts using the same
+// cryptographic algorithm family as the Root CA (RSA-2048 for our Root CA, or
+// ECDSA P-256 if an ECDSA CA was loaded) with explicit CommonName, SKID, and AKID.
 func (cm *CertificateManager) SignLeafCert(hosts []string) ([]byte, interface{}, error) {
-	// Generate leaf key (ECDSA is faster)
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if cm.RootCert == nil || cm.RootKey == nil {
+		return nil, nil, errors.New("root CA not initialized")
+	}
+
+	var (
+		priv     interface{}
+		pub      interface{}
+		keyUsage x509.KeyUsage
+		err      error
+	)
+	switch cm.RootKey.(type) {
+	case *ecdsa.PrivateKey:
+		var ecPriv *ecdsa.PrivateKey
+		ecPriv, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		priv = ecPriv
+		pub = &ecPriv.PublicKey
+		keyUsage = x509.KeyUsageDigitalSignature
+	default:
+		var rsaPriv *rsa.PrivateKey
+		rsaPriv, err = rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			return nil, nil, err
+		}
+		priv = rsaPriv
+		pub = &rsaPriv.PublicKey
+		keyUsage = x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
+	}
+
+	serialNumber, err := randomPositiveSerial128()
 	if err != nil {
 		return nil, nil, err
 	}
 
-	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
-	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
-	if err != nil {
-		return nil, nil, err
+	commonName := "snirect.local"
+	if len(hosts) > 0 && hosts[0] != "" {
+		commonName = hosts[0]
+	}
+
+	akid := cm.RootCert.SubjectKeyId
+	if len(akid) == 0 {
+		akid = computeSPKIKeyID(cm.RootCert.PublicKey)
 	}
 
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
+			CommonName:   commonName,
 			Organization: []string{"Snirect Proxy"},
 		},
 		NotBefore:             time.Now().Add(-1 * time.Hour),
 		NotAfter:              time.Now().Add(180 * 24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
+		KeyUsage:              keyUsage,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  false,
-		DNSNames:              hosts,
+		SubjectKeyId:          computeSPKIKeyID(pub),
+		AuthorityKeyId:        akid,
 	}
 
 	// An IP entry belongs in IPAddresses, not DNSNames — x509 rejects IP
@@ -251,13 +314,13 @@ func (cm *CertificateManager) SignLeafCert(hosts []string) ([]byte, interface{},
 	for _, h := range hosts {
 		if ip := net.ParseIP(h); ip != nil {
 			template.IPAddresses = append(template.IPAddresses, ip)
-		} else {
+		} else if h != "" {
 			dnsNames = append(dnsNames, h)
 		}
 	}
 	template.DNSNames = dnsNames
 
-	derBytes, err := x509.CreateCertificate(rand.Reader, &template, cm.RootCert, &priv.PublicKey, cm.RootKey)
+	derBytes, err := x509.CreateCertificate(rand.Reader, &template, cm.RootCert, pub, cm.RootKey)
 	if err != nil {
 		return nil, nil, err
 	}

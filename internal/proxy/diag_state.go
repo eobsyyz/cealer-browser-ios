@@ -43,9 +43,10 @@ type GoogleLoginTraceEntry struct {
 	Err            string `json:"err,omitempty"`
 }
 
-// HeaderCookieAudit summarizes Set-Cookie multi-value preservation and Alt-Svc stripping.
+// HeaderCookieAudit summarizes Set-Cookie multi-value preservation and Alt-Svc / HSTS stripping.
 type HeaderCookieAudit struct {
 	AltSvcStrippedCount       uint64 `json:"alt_svc_stripped_count"`
+	HSTSStrippedCount         uint64 `json:"hsts_stripped_count"`
 	ResponsesWithSetCookie    uint64 `json:"responses_with_set_cookie"`
 	MultiSetCookieResponses   uint64 `json:"multi_set_cookie_responses"`
 	DiagCookiesProbeHeaderCnt int    `json:"diag_cookies_probe_header_count"`
@@ -75,16 +76,20 @@ type ConnectTraceEntry struct {
 // RawConnectEvent records every CONNECT from the very first line of entry
 // regardless of whether it matched a rule, took MITM, or took TUNNEL_DIRECT.
 type RawConnectEvent struct {
-	id           uint64
-	Timestamp    string `json:"ts"`
-	HostPort     string `json:"host_port"`
-	MatchedRule  string `json:"matched_rule"` // rule group name or "NONE"
-	Mode         string `json:"mode"`         // "MITM" | "TUNNEL_DIRECT" | "LOCAL_DIAG"
-	TargetIP     string `json:"target_ip"`
-	UpstreamSNI  string `json:"upstream_sni"`
-	ClientTLSErr string `json:"client_tls_err"`
-	UpstreamErr  string `json:"upstream_err"`
-	HTTPStatus   int    `json:"http_status"`
+	id                 uint64
+	Timestamp          string `json:"ts"`
+	HostPort           string `json:"host_port"`
+	MatchedRule        string `json:"matched_rule"` // rule group name or "NONE"
+	Mode               string `json:"mode"`         // "MITM" | "TUNNEL_DIRECT" | "LOCAL_DIAG"
+	TargetIP           string `json:"target_ip"`
+	UpstreamSNI        string `json:"upstream_sni"`
+	ClientBytesRead    int64  `json:"client_bytes_read"`
+	ClientBytesWritten int64  `json:"client_bytes_written"`
+	ClientFirstHex     string `json:"client_first_hex,omitempty"`
+	ClientLastHex      string `json:"client_last_hex,omitempty"`
+	ClientTLSErr       string `json:"client_tls_err"`
+	UpstreamErr        string `json:"upstream_err"`
+	HTTPStatus         int    `json:"http_status"`
 }
 
 const (
@@ -104,6 +109,7 @@ var (
 	totalAcceptedConns      atomic.Int64
 	totalConnectRequests    atomic.Uint64
 	altSvcStrippedCount     atomic.Uint64
+	hstsStrippedCount       atomic.Uint64
 	responsesWithSetCookie  atomic.Uint64
 	multiSetCookieResponses atomic.Uint64
 
@@ -339,8 +345,16 @@ func SnapshotGoogleLoginTrace() []GoogleLoginTraceEntry {
 
 // RecordHeaderAudit updates Alt-Svc stripping and Set-Cookie counters.
 func RecordHeaderAudit(altSvcRemoved bool, setCookieCount int) {
+	RecordHeaderAuditEx(altSvcRemoved, false, setCookieCount)
+}
+
+// RecordHeaderAuditEx updates Alt-Svc, HSTS stripping, and Set-Cookie counters.
+func RecordHeaderAuditEx(altSvcRemoved, hstsRemoved bool, setCookieCount int) {
 	if altSvcRemoved {
 		altSvcStrippedCount.Add(1)
+	}
+	if hstsRemoved {
+		hstsStrippedCount.Add(1)
 	}
 	if setCookieCount > 0 {
 		responsesWithSetCookie.Add(1)
@@ -354,6 +368,7 @@ func RecordHeaderAudit(altSvcRemoved bool, setCookieCount int) {
 func SnapshotHeaderAudit() HeaderCookieAudit {
 	return HeaderCookieAudit{
 		AltSvcStrippedCount:     altSvcStrippedCount.Load(),
+		HSTSStrippedCount:       hstsStrippedCount.Load(),
 		ResponsesWithSetCookie:  responsesWithSetCookie.Load(),
 		MultiSetCookieResponses: multiSetCookieResponses.Load(),
 	}

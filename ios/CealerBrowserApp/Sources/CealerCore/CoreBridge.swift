@@ -523,17 +523,102 @@ public enum CoreBridge {
         return cert
     }
 
+    public struct DiagnosticLeafExportResponse: Codable, Sendable {
+        public let ok: Bool
+        public let host: String?
+        public let leafB64: String?
+        public let rootB64: String?
+        public let rootSHA256: String?
+        public let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case ok, host, error
+            case leafB64 = "leaf_b64"
+            case rootB64 = "root_b64"
+            case rootSHA256 = "root_sha256"
+        }
+    }
+
+    public struct SystemSSLTrustAudit: Sendable {
+        public let trusted: Bool
+        public let host: String
+        public let rootSHA256: String
+        public let errorDescription: String
+        public let trustResultDetails: String
+
+        public func toDictionary() -> [String: Any] {
+            [
+                "trusted": trusted,
+                "host": host,
+                "root_sha256": rootSHA256,
+                "error_description": errorDescription,
+                "trust_result_details": trustResultDetails,
+            ]
+        }
+    }
+
+    public static func exportDiagnosticLeafDER(host: String = "github.com") -> DiagnosticLeafExportResponse {
+        configureDataDir()
+        let raw = withMutableCString(host) { cHost in
+            takeCString(SnirectExportDiagnosticLeafDER(cHost))
+        }
+        return decode(DiagnosticLeafExportResponse.self, from: raw)
+            ?? DiagnosticLeafExportResponse(ok: false, host: host, leafB64: nil, rootB64: nil, rootSHA256: nil, error: "无效核心响应: \(raw)")
+    }
+
+    /// Evaluates [leafCert, rootCert] strictly with SecPolicyCreateSSL(true, host)
+    /// WITHOUT SecTrustSetAnchorCertificates — matching the exact system `trustd`
+    /// verification enforced for HSTS-preloaded/locked domains (github.com, google.com).
+    public static func auditSystemSSLTrust(host: String = "github.com") -> SystemSSLTrustAudit {
+        let exported = exportDiagnosticLeafDER(host: host)
+        let rootHash = exported.rootSHA256 ?? ""
+        guard exported.ok,
+              let leafB64 = exported.leafB64, let leafDER = Data(base64Encoded: leafB64),
+              let rootB64 = exported.rootB64, let rootDER = Data(base64Encoded: rootB64),
+              let leafCert = SecCertificateCreateWithData(nil, leafDER as CFData),
+              let rootCert = SecCertificateCreateWithData(nil, rootDER as CFData)
+        else {
+            return SystemSSLTrustAudit(
+                trusted: false,
+                host: host,
+                rootSHA256: rootHash,
+                errorDescription: exported.error ?? "无法导出测试叶证书或根证书",
+                trustResultDetails: ""
+            )
+        }
+
+        let policy = SecPolicyCreateSSL(true, host as CFString)
+        var trust: SecTrust?
+        let status = SecTrustCreateWithCertificates([leafCert, rootCert] as CFArray, policy, &trust)
+        guard status == errSecSuccess, let secTrust = trust else {
+            return SystemSSLTrustAudit(
+                trusted: false,
+                host: host,
+                rootSHA256: rootHash,
+                errorDescription: "SecTrustCreateWithCertificates failed: OSStatus \(status)",
+                trustResultDetails: ""
+            )
+        }
+
+        var cfError: CFError?
+        let ok = SecTrustEvaluateWithError(secTrust, &cfError)
+        let details = (SecTrustCopyResult(secTrust) as NSDictionary?)?.description ?? ""
+        let errDesc = cfError.map { "\(($0 as Error).localizedDescription) (\($0))" } ?? "none"
+        return SystemSSLTrustAudit(
+            trusted: ok,
+            host: host,
+            rootSHA256: rootHash,
+            errorDescription: errDesc,
+            trustResultDetails: details
+        )
+    }
+
     public static func checkSystemCATrust() -> CATrustStatus {
-        guard let cert = loadLocalCACertificate() else {
+        guard loadLocalCACertificate() != nil else {
             return .notGenerated
         }
-        var trust: SecTrust?
-        let status = SecTrustCreateWithCertificates([cert] as CFArray, SecPolicyCreateBasicX509(), &trust)
-        guard status == errSecSuccess, let trust else {
-            return .untrusted
-        }
-        var error: CFError?
-        return SecTrustEvaluateWithError(trust, &error) ? .trusted : .untrusted
+        let audit = auditSystemSSLTrust(host: "github.com")
+        return audit.trusted ? .trusted : .untrusted
     }
 
     /// Anchor-pinned verification against this app's locally generated Root CA

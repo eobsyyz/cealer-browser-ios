@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -592,6 +593,45 @@ func (e *coreEngine) getCACertPEM() string {
 		return ""
 	}
 	return string(pemBytes)
+}
+
+func (e *coreEngine) exportDiagnosticLeafDER(host string) string {
+	if strings.TrimSpace(host) == "" {
+		host = "github.com"
+	}
+	e.mu.Lock()
+	activeCA := e.ca
+	dataDir := e.resolvedDataDirLocked()
+	e.mu.Unlock()
+
+	var ephemeralCA *cert.CertificateManager
+	if activeCA == nil {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return mobilebridge.MarshalJSON(map[string]interface{}{"ok": false, "error": err.Error()})
+		}
+		var err error
+		ephemeralCA, err = cert.NewCertificateManager(
+			filepath.Join(dataDir, "ca.crt"),
+			filepath.Join(dataDir, "ca.key"),
+		)
+		if err != nil {
+			return mobilebridge.MarshalJSON(map[string]interface{}{"ok": false, "error": err.Error()})
+		}
+		defer func() { _ = ephemeralCA.Close() }()
+		activeCA = ephemeralCA
+	}
+
+	leafDER, rootDER, rootSHA256, err := activeCA.ExportDiagnosticLeafDER(host)
+	if err != nil {
+		return mobilebridge.MarshalJSON(map[string]interface{}{"ok": false, "error": err.Error()})
+	}
+	return mobilebridge.MarshalJSON(map[string]interface{}{
+		"ok":          true,
+		"host":        host,
+		"leaf_b64":    base64.StdEncoding.EncodeToString(leafDER),
+		"root_b64":    base64.StdEncoding.EncodeToString(rootDER),
+		"root_sha256": rootSHA256,
+	})
 }
 
 func (e *coreEngine) getStatus() string {

@@ -48,6 +48,11 @@ func SnirectGetCACertPEM() *C.char {
 	return C.CString(defaultEngine.getCACertPEM())
 }
 
+//export SnirectExportDiagnosticLeafDER
+func SnirectExportDiagnosticLeafDER(host *C.char) *C.char {
+	return C.CString(defaultEngine.exportDiagnosticLeafDER(cToGoString(host)))
+}
+
 //export SnirectGetStatus
 func SnirectGetStatus() *C.char {
 	return C.CString(defaultEngine.getStatus())

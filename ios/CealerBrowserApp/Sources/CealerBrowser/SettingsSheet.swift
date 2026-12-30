@@ -319,8 +319,26 @@ struct SettingsSheet: View {
 
     @ViewBuilder
     private var certSection: some View {
-        Section("根证书状态") {
+        Section("根证书状态（系统 SSL 链实测）") {
             LabeledContent("状态", value: controller.caTrustStatus.displayName)
+            if let audit = controller.caTrustAudit {
+                if !audit.rootSHA256.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("当前沙盒 Root CA SHA-256（与系统描述文件核对）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(audit.rootSHA256)
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+                if !audit.trusted && !audit.errorDescription.isEmpty {
+                    Text("系统 trustd 报错：\(audit.errorDescription)")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+            }
             Button {
                 controller.installCAProfileViaSafari()
             } label: {
@@ -341,7 +359,7 @@ struct SettingsSheet: View {
             Text("3. 关键一步：前往「设置」→「通用」→「关于本机」→「证书信任设置」，打开「Cealer Browser Root CA」完全信任开关。")
                 .font(.caption)
                 .fontWeight(.semibold)
-            Text("说明：GitHub、X 等现代站点依赖大量 JS、图片、API 和 WebSocket 子资源，完成系统完全信任后才能稳定加载。该证书仅保存在本机沙盒，私钥不会离开设备。")
+            Text("说明：GitHub / Google 启用了 HSTS，WebKit 强制要求系统级 SSL 信任（必须重装与上方 SHA-256 一致的最新描述文件并打开完全信任开关）。该证书仅保存在本机沙盒，私钥不会离开设备。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -398,8 +416,8 @@ struct SettingsSheet: View {
 
     @ViewBuilder
     private var diagnosticsSection: some View {
-        Section("一键诊断 v1.5.0（5 秒定位）") {
-            Text("自动探测隔离 UUID DataStore 审计、Go Accept()/raw_connect_ring 入口统计、同款 WKWebView 连续探针（diag.cealer.local/ping、/cookies、github.com）、GitHub 三模式矩阵、Sticky GFE IP 与 Google 登录轨迹。")
+        Section("一键诊断 v1.6.0（5 秒定位）") {
+            Text("自动探测系统 SecPolicyCreateSSL 真实信任审计、InspectConn TLS 字节探针（区分 ClientHello 未发出 vs 收到证书后拒签）、隔离 DataStore 审计、WKWebView 连续探针（diag.cealer.local、github.com、gemini.google.com）与 GitHub/GFE 矩阵。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 

@@ -49,8 +49,9 @@ func copyHeaderPreserveMulti(dst, src http.Header) {
 	}
 }
 
-// sanitizeMITMResponse strips Alt-Svc (prevents QUIC/H3 bypass) and audits
-// Set-Cookie multi-value preservation.
+// sanitizeMITMResponse strips Alt-Svc (prevents QUIC/H3 bypass),
+// Strict-Transport-Security (prevents dynamic HSTS lock on non-preload sites),
+// and Public-Key-Pins, and audits Set-Cookie multi-value preservation.
 func sanitizeMITMResponse(resp *http.Response) (altSvcRemoved bool, setCookieCount int) {
 	if resp == nil || resp.Header == nil {
 		return false, 0
@@ -59,8 +60,16 @@ func sanitizeMITMResponse(resp *http.Response) (altSvcRemoved bool, setCookieCou
 		resp.Header.Del("Alt-Svc")
 		altSvcRemoved = true
 	}
+	var hstsRemoved bool
+	if len(resp.Header.Values("Strict-Transport-Security")) > 0 {
+		resp.Header.Del("Strict-Transport-Security")
+		hstsRemoved = true
+	}
+	if len(resp.Header.Values("Public-Key-Pins")) > 0 {
+		resp.Header.Del("Public-Key-Pins")
+	}
 	setCookieCount = len(resp.Header.Values("Set-Cookie"))
-	RecordHeaderAudit(altSvcRemoved, setCookieCount)
+	RecordHeaderAuditEx(altSvcRemoved, hstsRemoved, setCookieCount)
 	return altSvcRemoved, setCookieCount
 }
 

@@ -189,25 +189,63 @@ struct WebViewContainer: UIViewRepresentable {
                 return
             }
             let scheme = (url.scheme ?? "").lowercased()
-            switch scheme {
-            case "http", "https", "about", "data", "blob", "":
-                if let host = url.host?.lowercased(),
-                   host.contains("google."),
-                   url.path == "/url",
-                   let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                   let target = comps.queryItems?.first(where: { $0.name == "q" || $0.name == "url" })?.value
-                {
-                    let targetHost = URL(string: target)?.host ?? target
-                    Task { @MainActor in
-                        self.controller?.recordNavigationHint("Google redirect: \(host) -> \(targetHost)")
-                    }
+            let allowedSchemes: Set<String> = ["http", "https", "about", "data", "blob", ""]
+            guard allowedSchemes.contains(scheme) else {
+                // Cancel non-web app-launch schemes (e.g. googlegemini://, googleapp://, intent://, twitter://)
+                // so redirects stay inside Cealer Browser instead of invoking external apps.
+                Task { @MainActor in
+                    self.controller?.recordNavigationHint("Blocked app scheme: \(url.absoluteString)")
                 }
-                decisionHandler(.allow)
-            default:
-                // Cancel non-web app-launch schemes (e.g. intent://, googleapp://, twitter://)
-                // so redirects do not trigger NSURLErrorUnsupportedURL (-1002).
                 decisionHandler(.cancel)
+                return
             }
+
+            if let host = url.host?.lowercased(),
+               host.contains("google."),
+               url.path == "/url",
+               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let target = comps.queryItems?.first(where: { $0.name == "q" || $0.name == "url" })?.value
+            {
+                let targetHost = URL(string: target)?.host ?? target
+                Task { @MainActor in
+                    self.controller?.recordNavigationHint("Google redirect: \(host) -> \(targetHost)")
+                }
+            }
+
+            // Pure public-API Universal Links suppression:
+            // On iPadOS, Universal Links only trigger on `.linkActivated` when returning `.allow`.
+            // Programmatic `webView.load(req)` never triggers Universal Links and delivers `.other`
+            // so it never loops. Keep OAuth targetFrame==nil popups and subframes untouched.
+            let method = (navigationAction.request.httpMethod ?? "GET").uppercased()
+            if navigationAction.navigationType == .linkActivated,
+               method == "GET",
+               (scheme == "http" || scheme == "https")
+            {
+                if navigationAction.targetFrame == nil {
+                    if isOAuthOrLoginPopupURL(url) {
+                        decisionHandler(.allow)
+                        return
+                    }
+                    decisionHandler(.cancel)
+                    let req = navigationAction.request
+                    lastRequestedURL = url.absoluteString
+                    DispatchQueue.main.async {
+                        webView.load(req)
+                    }
+                    return
+                }
+                if navigationAction.targetFrame?.isMainFrame == true {
+                    decisionHandler(.cancel)
+                    let req = navigationAction.request
+                    lastRequestedURL = url.absoluteString
+                    DispatchQueue.main.async {
+                        webView.load(req)
+                    }
+                    return
+                }
+            }
+
+            decisionHandler(.allow)
         }
 
         // MARK: - Strict Local-CA Trust Fallback
@@ -225,7 +263,12 @@ struct WebViewContainer: UIViewRepresentable {
             }
 
             // Accept certificates anchored to this app's Root CA (SecTrustSetAnchorCertificatesOnly = false).
-            if CoreBridge.isTrustSignedByLocalCA(serverTrust) {
+            let host = challenge.protectionSpace.host
+            let ok = CoreBridge.isTrustSignedByLocalCA(serverTrust)
+            Task { @MainActor in
+                self.controller?.recordChallengeAudit(host: host, localCAOK: ok, isPopup: self.popupControllers[ObjectIdentifier(webView)] != nil)
+            }
+            if ok {
                 completionHandler(.useCredential, URLCredential(trust: serverTrust))
             } else {
                 completionHandler(.performDefaultHandling, nil)

@@ -960,9 +960,11 @@ func (s *ProxyServer) handleConnWithTrace(ctx context.Context, clientConn net.Co
 	// explicitly locked to ["http/1.1"]. Never dial upstream before the client
 	// TLS handshake completes, so upstream failures return HTTP/1.1 502 Bad
 	// Gateway instead of triggering NSURLErrorSecureConnectionFailed (-1200).
-	ticketKeys := s.sessionTicketKeys()
+	inspectClient := NewInspectConn(clientConn)
 	clientTLS := &tls.Config{
-		NextProtos: []string{"http/1.1"},
+		NextProtos:             []string{"http/1.1"},
+		MinVersion:             tls.VersionTLS12,
+		SessionTicketsDisabled: true,
 		GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if h.ServerName == "" {
 				h.ServerName = effectiveHost
@@ -970,11 +972,8 @@ func (s *ProxyServer) handleConnWithTrace(ctx context.Context, clientConn net.Co
 			return s.CA.GetCertificate(h)
 		},
 	}
-	if len(ticketKeys) > 0 {
-		clientTLS.SetSessionTicketKeys(ticketKeys)
-	}
 
-	tlsClientConn := tls.Server(clientConn, clientTLS)
+	tlsClientConn := tls.Server(inspectClient, clientTLS)
 	clientHSTimeout := s.dialTimeout()
 	if clientHSTimeout > 15*time.Second {
 		clientHSTimeout = 15 * time.Second
@@ -982,13 +981,20 @@ func (s *ProxyServer) handleConnWithTrace(ctx context.Context, clientConn net.Co
 	hsCtx, hsCancel := context.WithTimeout(ctx, clientHSTimeout)
 	err := tlsClientConn.HandshakeContext(hsCtx)
 	hsCancel()
+	bytesIn, bytesOut, firstHex, lastHex := inspectClient.Snapshot()
+	rawUpdate(func(ev *RawConnectEvent) {
+		ev.ClientBytesRead = bytesIn
+		ev.ClientBytesWritten = bytesOut
+		ev.ClientFirstHex = firstHex
+		ev.ClientLastHex = lastHex
+	})
 	if err != nil {
 		rawUpdate(func(ev *RawConnectEvent) { ev.ClientTLSErr = truncateDiag(err.Error(), 120) })
-		RecordConnectTrace(effectiveHost, port, "client_tls_err", err.Error())
+		RecordConnectTrace(effectiveHost, port, "client_tls_err", fmt.Sprintf("%s (in=%d out=%d first=%s last=%s)", err.Error(), bytesIn, bytesOut, firstHex, lastHex))
 		if errors.Is(err, errSinkholeIP) || isExpectedClientHandshakeAbort(err) {
-			logger.Client().Debug("client TLS handshake aborted", "host", effectiveHost, "error", err)
+			logger.Client().Debug("client TLS handshake aborted", "host", effectiveHost, "error", err, "in", bytesIn, "out", bytesOut)
 		} else {
-			logger.Client().Warn("client TLS handshake failed", "host", effectiveHost, "error", err)
+			logger.Client().Warn("client TLS handshake failed", "host", effectiveHost, "error", err, "in", bytesIn, "out", bytesOut)
 		}
 		if s.OnClientCertReject != nil && (uid > 0 || src != "") {
 			s.OnClientCertReject(uid, src, effectiveHost, err.Error())
@@ -1093,8 +1099,14 @@ func (s *ProxyServer) hijackConnection(w http.ResponseWriter) (net.Conn, error) 
 	if !ok {
 		return nil, fmt.Errorf("hijacking not supported")
 	}
-	conn, _, err := hijacker.Hijack()
-	return conn, err
+	conn, brw, err := hijacker.Hijack()
+	if err != nil {
+		return nil, err
+	}
+	if brw != nil && brw.Reader != nil && brw.Reader.Buffered() > 0 {
+		return newGitHubBufferedConn(conn, brw.Reader), nil
+	}
+	return conn, nil
 }
 
 // clientUID extracts the originating app uid the mobile netstack relay pins

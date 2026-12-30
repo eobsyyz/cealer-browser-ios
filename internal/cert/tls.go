@@ -2,9 +2,12 @@ package cert
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -107,4 +110,26 @@ func (cm *CertificateManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.C
 
 func (cm *CertificateManager) GetRootCACertPEM() []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cm.RootCert.Raw})
+}
+
+// ExportDiagnosticLeafDER mints or returns the cached leaf DER for host along
+// with the Root CA DER and lowercase SHA-256 fingerprint of the Root CA DER.
+func (cm *CertificateManager) ExportDiagnosticLeafDER(host string) (leafDER, rootDER []byte, rootSHA256Hex string, err error) {
+	if cm == nil || cm.RootCert == nil {
+		return nil, nil, "", errors.New("root CA not initialized")
+	}
+	if strings.TrimSpace(host) == "" {
+		host = "github.com"
+	}
+	cert, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: host})
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if len(cert.Certificate) == 0 {
+		return nil, nil, "", errors.New("empty certificate chain")
+	}
+	leafDER = append([]byte(nil), cert.Certificate[0]...)
+	rootDER = append([]byte(nil), cm.RootCert.Raw...)
+	sum := sha256.Sum256(rootDER)
+	return leafDER, rootDER, hex.EncodeToString(sum[:]), nil
 }

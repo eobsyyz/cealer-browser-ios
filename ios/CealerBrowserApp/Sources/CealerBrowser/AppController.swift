@@ -53,6 +53,7 @@ final class AppController: ObservableObject {
     @Published var webViewEpoch: Int = 0
 
     @Published var caTrustStatus: CATrustStatus = .unknown
+    @Published var caTrustAudit: CoreBridge.SystemSSLTrustAudit?
     @Published var isSyncingRules: Bool = false
     @Published var lastSyncAlert: String?
     @Published var catalog: RuleCatalogResponse = RuleCatalogResponse()
@@ -63,6 +64,7 @@ final class AppController: ObservableObject {
     @Published var fullDiagReport: String = ""
     @Published var wkWebViewErrors: [WKWebViewErrorRecord] = []
     private var navigationHints: [String] = []
+    private var challengeAudit: [String] = []
 
     @Published var tabs: [BrowserTab] = [BrowserTab()]
     @Published var activeTabID: UUID
@@ -380,10 +382,22 @@ final class AppController: ObservableObject {
 
     func refreshCATrust() {
         Task.detached(priority: .utility) {
-            let status = CoreBridge.checkSystemCATrust()
+            let hasLocal = CoreBridge.loadLocalCACertificate() != nil
+            let audit = hasLocal ? CoreBridge.auditSystemSSLTrust(host: "github.com") : nil
+            let status: CATrustStatus = !hasLocal ? .notGenerated : ((audit?.trusted == true) ? .trusted : .untrusted)
             await MainActor.run {
+                self.caTrustAudit = audit
                 self.caTrustStatus = status
             }
+        }
+    }
+
+    func recordChallengeAudit(host: String, localCAOK: Bool, isPopup: Bool) {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        challengeAudit.append("[\(fmt.string(from: Date()))] host=\(host) local_ca_ok=\(localCAOK) popup=\(isPopup)")
+        if challengeAudit.count > 20 {
+            challengeAudit = Array(challengeAudit.suffix(20))
         }
     }
 
@@ -465,8 +479,16 @@ final class AppController: ObservableObject {
             }
         }
 
-        let trustStatus = caTrustStatus.displayName
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
+        let hasLocalCA = CoreBridge.loadLocalCACertificate() != nil
+        let sslAudit = await Task.detached(priority: .userInitiated) {
+            hasLocalCA ? CoreBridge.auditSystemSSLTrust(host: "github.com") : nil
+        }.value
+        let resolvedTrustStatus: CATrustStatus = !hasLocalCA ? .notGenerated : ((sslAudit?.trusted == true) ? .trusted : .untrusted)
+        caTrustAudit = sslAudit
+        caTrustStatus = resolvedTrustStatus
+
+        let trustStatus = resolvedTrustStatus.displayName
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.0"
         let wkErrorsJSON: String
         if let data = try? JSONEncoder().encode(wkWebViewErrors),
            let s = String(data: data, encoding: .utf8)
@@ -484,13 +506,17 @@ final class AppController: ObservableObject {
             )
         }.value
 
-        // Merge Swift-side datastore_audit, wkwebview_live_probe, and navigation_hints
-        // right into the Go-generated JSON report for a single copy-pasteable report.
+        // Merge Swift-side system_ssl_trust_audit, datastore_audit, wkwebview_live_probe,
+        // challenge_audit, and navigation_hints into a single copy-pasteable report.
         if let data = baseJSON.data(using: .utf8),
            var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         {
+            if let sslAudit {
+                obj["system_ssl_trust_audit"] = sslAudit.toDictionary()
+            }
             obj["datastore_audit"] = ProxyDataStoreManager.shared.auditSnapshot(effectiveUserAgent: probeSuite.effectiveUserAgent)
             obj["wkwebview_live_probe"] = probeSuite.results
+            obj["challenge_audit"] = challengeAudit
             obj["navigation_hints"] = navigationHints
             if let merged = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
                let text = String(data: merged, encoding: .utf8)
@@ -662,6 +688,8 @@ private final class WKWebViewLiveProbeRunner: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<NSError?, Never>?
     private var timeoutTask: Task<Void, Never>?
+    private var challengeInvoked: Bool = false
+    private var challengeLocalCAOK: Bool?
 
     func runSuite() async -> SuiteResult {
         let config = ProxyDataStoreManager.shared.makeConfiguration(desktopMode: true)
@@ -675,10 +703,13 @@ private final class WKWebViewLiveProbeRunner: NSObject, WKNavigationDelegate {
             "https://diag.cealer.local/ping",
             "https://diag.cealer.local/cookies",
             "https://github.com/",
+            "https://gemini.google.com/",
         ]
 
         var effectiveUA = ""
         for target in targets {
+            challengeInvoked = false
+            challengeLocalCAOK = nil
             let start = Date()
             let err = await loadOnce(urlString: target, in: wv, timeoutSec: target.contains("diag.cealer.local") ? 4 : 8)
             let rttMS = Int(Date().timeIntervalSince(start) * 1000)
@@ -687,7 +718,11 @@ private final class WKWebViewLiveProbeRunner: NSObject, WKNavigationDelegate {
                 "url": target,
                 "ok": err == nil,
                 "rtt_ms": rttMS,
+                "challenge_invoked": challengeInvoked,
             ]
+            if let chOK = challengeLocalCAOK {
+                entry["challenge_local_ca_ok"] = chOK
+            }
             if let err {
                 entry["error_domain"] = err.domain
                 entry["error_code"] = err.code
@@ -755,7 +790,10 @@ private final class WKWebViewLiveProbeRunner: NSObject, WKNavigationDelegate {
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        if CoreBridge.isTrustSignedByLocalCA(serverTrust) {
+        challengeInvoked = true
+        let ok = CoreBridge.isTrustSignedByLocalCA(serverTrust)
+        challengeLocalCAOK = ok
+        if ok {
             completionHandler(.useCredential, URLCredential(trust: serverTrust))
         } else {
             completionHandler(.performDefaultHandling, nil)
