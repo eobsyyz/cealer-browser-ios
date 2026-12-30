@@ -343,25 +343,49 @@ struct MainView: View {
     @ViewBuilder
     private var contentArea: some View {
         ZStack {
-            ForEach(controller.tabs) { tab in
-                let isSelected = tab.id == controller.activeTabID
-                Group {
-                    if tab.isHomeDirectory {
-                        DirectoryView(controller: controller)
-                    } else {
-                        WebViewContainer(
-                            tabID: tab.id,
-                            targetURL: tab.urlString,
-                            loadTrigger: tab.loadTrigger,
-                            desktopMode: controller.settings.desktopMode,
-                            controller: controller
-                        )
-                        .id("\(tab.id.uuidString)-\(controller.webViewEpoch)")
+            if !controller.isProxyReady {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .controlSize(.large)
+                    Text("正在启动本地代理并绑定隔离 DataStore...")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if let err = controller.proxyError {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                        Button("重试") {
+                            Task {
+                                await controller.startProxyAndConfigureDataStore()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
                 }
-                .opacity(isSelected ? 1 : 0)
-                .allowsHitTesting(isSelected)
-                .zIndex(isSelected ? 1 : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ForEach(controller.tabs) { tab in
+                    let isSelected = tab.id == controller.activeTabID
+                    Group {
+                        if tab.isHomeDirectory {
+                            DirectoryView(controller: controller)
+                        } else {
+                            WebViewContainer(
+                                tabID: tab.id,
+                                targetURL: tab.urlString,
+                                loadTrigger: tab.loadTrigger,
+                                desktopMode: controller.settings.desktopMode,
+                                controller: controller
+                            )
+                            .id("\(tab.id.uuidString)-\(controller.webViewEpoch)")
+                        }
+                    }
+                    .opacity(isSelected ? 1 : 0)
+                    .allowsHitTesting(isSelected)
+                    .zIndex(isSelected ? 1 : 0)
+                }
             }
         }
     }

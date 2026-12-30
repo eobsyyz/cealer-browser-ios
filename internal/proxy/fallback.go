@@ -16,10 +16,35 @@ func isGitHubPrimaryHost(h string) bool {
 	switch h {
 	case "github.com", "www.github.com", "api.github.com", "gist.github.com",
 		"codeload.github.com", "uploads.github.com", "upload.github.com",
-		"collector.github.com", "alive.github.com":
+		"collector.github.com", "alive.github.com", "education.github.com",
+		"status.github.com":
 		return true
 	default:
 		return false
+	}
+}
+
+func classifyRuleGroup(host string) string {
+	h := normalizeFallbackHost(host)
+	switch {
+	case h == diagVirtualHost:
+		return "LOCAL_DIAG"
+	case isGitHubPrimaryHost(h):
+		return "GITHUB_PRIMARY"
+	case h == "docs.github.com" || h == "githubassets.com" || strings.HasSuffix(h, ".githubassets.com") ||
+		h == "githubusercontent.com" || strings.HasSuffix(h, ".githubusercontent.com") ||
+		h == "github.io" || strings.HasSuffix(h, ".github.io") ||
+		h == "githubstatus.com" || strings.HasSuffix(h, ".githubstatus.com"):
+		return "GITHUB_FASTLY_STATIC"
+	case isGFEHost(h):
+		return "GOOGLE_GFE"
+	case h == "x.com" || strings.HasSuffix(h, ".x.com") ||
+		h == "twitter.com" || strings.HasSuffix(h, ".twitter.com") ||
+		h == "t.co" || strings.HasSuffix(h, ".t.co") ||
+		h == "twimg.com" || strings.HasSuffix(h, ".twimg.com"):
+		return "X_TWITTER"
+	default:
+		return "CUSTOM_OR_OTHER"
 	}
 }
 
@@ -88,7 +113,8 @@ var gfeIPPool = []string{
 var fallbackPools = []ipFallbackPool{
 	{
 		match: func(h string) bool {
-			return h == "github.com" || h == "www.github.com" || h == "gist.github.com"
+			return h == "github.com" || h == "www.github.com" || h == "gist.github.com" ||
+				h == "education.github.com" || h == "status.github.com"
 		},
 		// Prioritize APAC Anycast (SG/JP) then GitHub direct 140.82.x for real SNI + TLSRecordSplitConn.
 		ips: []string{

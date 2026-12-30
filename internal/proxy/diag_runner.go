@@ -34,12 +34,20 @@ type GFEEndpointHealth struct {
 	Err        string `json:"err,omitempty"`
 }
 
-// FullDiagnosticsReport contains all 7 requested diagnostic sections.
+// ProxyIngressStats exposes Accept()-level counter and raw CONNECT ring buffer.
+type ProxyIngressStats struct {
+	TotalAcceptedConns int64             `json:"total_accepted_conns"`
+	RawConnectRing     []RawConnectEvent `json:"raw_connect_ring"`
+}
+
+// FullDiagnosticsReport contains all diagnostic sections (v1.5.0).
 type FullDiagnosticsReport struct {
 	GeneratedAt            string                  `json:"generated_at"`
 	AppVersion             string                  `json:"app_version,omitempty"`
 	CATrustStatus          string                  `json:"ca_trust_status,omitempty"`
+	StickyGFEIP            string                  `json:"sticky_gfe_ip,omitempty"`
 	LocalMITMProbe         LocalMITMLeafInfo       `json:"local_mitm_probe"`
+	ProxyIngressStats      ProxyIngressStats       `json:"proxy_ingress_stats"`
 	TotalConnectRequests   uint64                  `json:"total_connect_requests"`
 	ConnectTrace           []ConnectTraceEntry     `json:"connect_trace"`
 	GitHubTransportMatrix  []TransportMatrixEntry  `json:"github_transport_matrix"`
@@ -48,6 +56,38 @@ type FullDiagnosticsReport struct {
 	HeaderCookieAudit      HeaderCookieAudit       `json:"header_cookie_audit"`
 	GoogleLoginTrace       []GoogleLoginTraceEntry `json:"google_login_trace"`
 	WKWebViewErrors        []interface{}           `json:"wkwebview_errors"`
+}
+
+// WarmStickyGFEIP concurrently probes gfeIPPool for /generate_204 and pins the
+// lowest-latency working IP that does not redirect to /sorry/index.
+func (s *ProxyServer) WarmStickyGFEIP(ctx context.Context) string {
+	type res struct {
+		ip  string
+		rtt time.Duration
+		ok  bool
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	ch := make(chan res, len(gfeIPPool))
+	for _, ip := range gfeIPPool {
+		go func(ip string) {
+			h := probeSingleGFE(pCtx, ip, "www.google.com", "/generate_204")
+			ch <- res{ip: ip, rtt: time.Duration(h.RTTMS) * time.Millisecond, ok: h.OK && h.StatusCode == 204}
+		}(ip)
+	}
+	var bestIP string
+	var bestRTT time.Duration
+	for range gfeIPPool {
+		r := <-ch
+		if r.ok && (bestIP == "" || r.rtt < bestRTT) {
+			bestIP = r.ip
+			bestRTT = r.rtt
+		}
+	}
+	if bestIP != "" {
+		RecordStickyGFELatency(bestIP, bestRTT)
+	}
+	return GetStickyGFEIP(gfeIPPool)
 }
 
 // serveDiagVirtualHost serves https://diag.cealer.local locally after the client
@@ -131,11 +171,17 @@ func (s *ProxyServer) RunFullDiagnostics(ctx context.Context, caTrustStatus, app
 		wkErrors = []interface{}{}
 	}
 	totalConns, connTrace := SnapshotConnectTrace()
+	acceptedConns, rawRing := SnapshotRawConnectRing(25)
 	report := FullDiagnosticsReport{
-		GeneratedAt:            time.Now().Format(time.RFC3339),
-		AppVersion:             appVersion,
-		CATrustStatus:          caTrustStatus,
-		LocalMITMProbe:         SnapshotLocalMITMProbe(),
+		GeneratedAt:    time.Now().Format(time.RFC3339),
+		AppVersion:     appVersion,
+		CATrustStatus:  caTrustStatus,
+		StickyGFEIP:    GetStickyGFEIP(gfeIPPool),
+		LocalMITMProbe: SnapshotLocalMITMProbe(),
+		ProxyIngressStats: ProxyIngressStats{
+			TotalAcceptedConns: acceptedConns,
+			RawConnectRing:     rawRing,
+		},
 		TotalConnectRequests:   totalConns,
 		ConnectTrace:           connTrace,
 		GitHubTransportMatrix:  probeGitHubTransportMatrix(ctx),

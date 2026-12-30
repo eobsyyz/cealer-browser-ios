@@ -113,6 +113,16 @@ func (s *ProxyServer) serveMITMHTTP1(
 	matchedHook tunnelHook,
 	ctx context.Context,
 ) {
+	s.serveMITMHTTP1WithTrace(client, remote, host, clientAddr, remoteIP, matchedHook, ctx, nil)
+}
+
+func (s *ProxyServer) serveMITMHTTP1WithTrace(
+	client, remote net.Conn,
+	host, clientAddr, remoteIP string,
+	matchedHook tunnelHook,
+	ctx context.Context,
+	updateRaw func(func(*RawConnectEvent)),
+) {
 	defer client.Close()
 	defer remote.Close()
 
@@ -160,6 +170,12 @@ func (s *ProxyServer) serveMITMHTTP1(
 		_ = req.Body.Close()
 		if err != nil {
 			logger.Upstream().Debug("mitm h1 round-trip failed", "host", host, "path", reqPath, "error", err)
+			if updateRaw != nil {
+				updateRaw(func(ev *RawConnectEvent) {
+					ev.UpstreamErr = truncateDiag(err.Error(), 140)
+					ev.HTTPStatus = http.StatusBadGateway
+				})
+			}
 			RecordUnmatchedOrFailedHost(host, "failed", err.Error())
 			if isGFE {
 				RotateStickyGFEIP(gfeIPPool, remoteIP)
@@ -167,6 +183,13 @@ func (s *ProxyServer) serveMITMHTTP1(
 			}
 			writeMITMBadGateway(idleClient, host, err)
 			return
+		}
+
+		if updateRaw != nil {
+			status := resp.StatusCode
+			updateRaw(func(ev *RawConnectEvent) {
+				ev.HTTPStatus = status
+			})
 		}
 
 		loc := resp.Header.Get("Location")

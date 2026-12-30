@@ -383,6 +383,7 @@ func (e *coreEngine) startProxy(configJSON string) string {
 	ca.SetMaxCacheSize(iosCertCacheSize)
 
 	ps := proxy.NewProxyServer(coreCfg, loadedRules, ca, resolver)
+	ps.SetPreferFixedPort(true)
 	ps.SetOutboundDialer(keepalive.NewNoKeepAliveDialer(iosDialTimeoutSec * time.Second))
 	ps.SetSessionCacheSize(iosSessionCacheSize)
 	ps.SetIdleTimeout(iosIdleTimeout)
@@ -391,6 +392,7 @@ func (e *coreEngine) startProxy(configJSON string) string {
 		_ = resolver.Close()
 		return fail(fmt.Errorf("proxy listen: %w", err))
 	}
+	go ps.WarmStickyGFEIP(context.Background())
 
 	port := coreCfg.Server.Port
 	addr := fmt.Sprintf("127.0.0.1:%d", port)

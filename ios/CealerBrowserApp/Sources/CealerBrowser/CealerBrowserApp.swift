@@ -8,8 +8,8 @@ struct CealerBrowserApp: App {
     var body: some Scene {
         WindowGroup {
             MainView(controller: controller)
-                .onAppear {
-                    controller.bootstrap()
+                .task {
+                    await controller.bootstrapAsync()
                 }
                 .onChange(of: scenePhase) { _, phase in
                     switch phase {

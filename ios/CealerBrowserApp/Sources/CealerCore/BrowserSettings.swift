@@ -105,6 +105,7 @@ public struct BrowserSettings: Codable, Equatable, Sendable {
         BookmarkItem(title: "GitHub", url: "https://github.com"),
         BookmarkItem(title: "X (Twitter)", url: "https://x.com"),
         BookmarkItem(title: "Gemini", url: "https://gemini.google.com"),
+        BookmarkItem(title: "Google (无跳区)", url: "https://www.google.com/ncr"),
         BookmarkItem(title: "Gmail", url: "https://mail.google.com"),
         BookmarkItem(title: "Google 账号", url: "https://accounts.google.com"),
         BookmarkItem(title: "Wikipedia", url: "https://zh.wikipedia.org"),

@@ -33,6 +33,14 @@ struct WKWebViewErrorRecord: Codable, Equatable, Sendable {
     let domain: String
     let code: Int
     let message: String
+    let isPopup: Bool
+    let popupDelegateBound: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ts, url, domain, code, message
+        case isPopup = "is_popup"
+        case popupDelegateBound = "popup_delegate_bound"
+    }
 }
 
 @MainActor
@@ -40,6 +48,7 @@ final class AppController: ObservableObject {
     @Published var settings: BrowserSettings = BrowserSettings.load()
     @Published var proxyRunning: Bool = false
     @Published var proxyPort: Int = 0
+    @Published var isProxyReady: Bool = false
     @Published var proxyError: String?
     @Published var webViewEpoch: Int = 0
 
@@ -53,6 +62,7 @@ final class AppController: ObservableObject {
     @Published var isRunningFullDiag: Bool = false
     @Published var fullDiagReport: String = ""
     @Published var wkWebViewErrors: [WKWebViewErrorRecord] = []
+    private var navigationHints: [String] = []
 
     @Published var tabs: [BrowserTab] = [BrowserTab()]
     @Published var activeTabID: UUID
@@ -102,13 +112,13 @@ final class AppController: ObservableObject {
         return tabs[0]
     }
 
-    func bootstrap() {
+    func bootstrapAsync() async {
         guard !didBootstrap else { return }
         didBootstrap = true
         if settings.appLockEnabled {
             isAppLocked = true
         }
-        startProxyIfNeeded()
+        await startProxyAndConfigureDataStore()
         refreshCATrust()
         refreshCatalog()
 
@@ -164,10 +174,12 @@ final class AppController: ObservableObject {
         }
         backgroundEnteredAt = nil
 
-        if proxyRunning {
+        if proxyRunning && isProxyReady {
             CoreBridge.onWake()
-        } else {
-            startProxyIfNeeded()
+        } else if didBootstrap {
+            Task {
+                await startProxyAndConfigureDataStore()
+            }
         }
         refreshCATrust()
         if settings.autoSyncOnLaunch && shouldAutoSyncNow() && !isSyncingRules {
@@ -255,46 +267,50 @@ final class AppController: ObservableObject {
 
     // MARK: - Proxy & Rules
 
-    func startProxyIfNeeded() {
-        if proxyRunning && proxyPort > 0 {
+    func startProxyAndConfigureDataStore() async {
+        if proxyRunning && proxyPort > 0 && isProxyReady {
             return
         }
         let configJSON = settings.toEngineConfigJSON()
         let result = CoreBridge.startProxy(configJSON: configJSON)
-        if result.ok, let port = result.port, port > 0 {
-            proxyRunning = true
-            proxyPort = port
-            proxyError = nil
-            configureSharedWebDataStoreProxy(port: port)
-            webViewEpoch += 1
-        } else {
+        guard result.ok, let port = result.port, port > 0, port <= 65535 else {
             proxyRunning = false
             proxyPort = 0
+            isProxyReady = false
             proxyError = result.error ?? "本地代理启动失败"
+            return
+        }
+        proxyRunning = true
+        proxyPort = port
+        proxyError = nil
+        do {
+            try await ProxyDataStoreManager.shared.configure(port: UInt16(port))
+            isProxyReady = true
+            webViewEpoch += 1
+        } catch {
+            isProxyReady = false
+            proxyError = "隔离 DataStore 绑定失败：\(error.localizedDescription)"
         }
     }
 
     func restartProxy() {
+        isProxyReady = false
         _ = CoreBridge.stopProxy()
         proxyRunning = false
         proxyPort = 0
-        startProxyIfNeeded()
-        refreshCatalog()
+        Task {
+            await startProxyAndConfigureDataStore()
+            refreshCatalog()
+        }
     }
 
-    private var configuredProxyPort: Int = 0
-
-    /// Configures WKWebsiteDataStore.default().proxyConfigurations (iOS/iPadOS 17+)
-    /// so every WKWebView routes HTTP/HTTPS/WSS traffic to the in-process Go proxy.
-    /// Requires NO NetworkExtension entitlement and works with a free Apple ID in Sideloadly.
-    func configureSharedWebDataStoreProxy(port: Int) {
-        guard port > 0, port != configuredProxyPort, let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
-            return
+    func recordNavigationHint(_ hint: String) {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        navigationHints.append("[\(fmt.string(from: Date()))] \(hint)")
+        if navigationHints.count > 20 {
+            navigationHints = Array(navigationHints.suffix(20))
         }
-        let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
-        let proxyConfig = ProxyConfiguration(httpCONNECTProxy: endpoint)
-        WKWebsiteDataStore.default().proxyConfigurations = [proxyConfig]
-        configuredProxyPort = port
     }
 
     func syncRulesFromGitHub(manual: Bool) async {
@@ -402,7 +418,14 @@ final class AppController: ObservableObject {
         isTestingHost = false
     }
 
-    func recordWKWebViewError(url: String, domain: String, code: Int, message: String) {
+    func recordWKWebViewError(
+        url: String,
+        domain: String,
+        code: Int,
+        message: String,
+        isPopup: Bool = false,
+        popupDelegateBound: Bool = false
+    ) {
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm:ss"
         let rec = WKWebViewErrorRecord(
@@ -410,7 +433,9 @@ final class AppController: ObservableObject {
             url: url,
             domain: domain,
             code: code,
-            message: message
+            message: message,
+            isPopup: isPopup,
+            popupDelegateBound: popupDelegateBound
         )
         wkWebViewErrors.append(rec)
         if wkWebViewErrors.count > 10 {
@@ -423,24 +448,25 @@ final class AppController: ObservableObject {
         isRunningFullDiag = true
         defer { isRunningFullDiag = false }
 
-        if proxyPort > 0 {
-            configureSharedWebDataStoreProxy(port: proxyPort)
+        if !isProxyReady {
+            await startProxyAndConfigureDataStore()
         }
 
-        // Run real WKWebView probe against https://diag.cealer.local/ping so local_mitm_probe
-        // tests the exact WKWebView TLS / SecTrust / didReceive challenge path.
-        let probeErr = await LocalMITMProbeRunner.shared.runPing()
-        if let probeErr {
-            recordWKWebViewError(
-                url: "https://diag.cealer.local/ping",
-                domain: probeErr.domain,
-                code: probeErr.code,
-                message: probeErr.localizedDescription
-            )
+        // Run real WKWebView live probes on the EXACT same ProxyDataStoreManager store
+        // used by main browser tabs: /ping, /cookies, and https://github.com/.
+        let probeSuite = await WKWebViewLiveProbeRunner.shared.runSuite()
+        for item in probeSuite.results {
+            if let domain = item["error_domain"] as? String,
+               let code = item["error_code"] as? Int,
+               let url = item["url"] as? String,
+               let msg = item["error"] as? String
+            {
+                recordWKWebViewError(url: url, domain: domain, code: code, message: msg)
+            }
         }
 
         let trustStatus = caTrustStatus.displayName
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
         let wkErrorsJSON: String
         if let data = try? JSONEncoder().encode(wkWebViewErrors),
            let s = String(data: data, encoding: .utf8)
@@ -450,22 +476,36 @@ final class AppController: ObservableObject {
             wkErrorsJSON = "[]"
         }
 
-        let report = await Task.detached(priority: .userInitiated) {
+        let baseJSON = await Task.detached(priority: .userInitiated) {
             CoreBridge.runFullDiagnostics(
                 caTrustStatus: trustStatus,
                 appVersion: version,
                 wkErrorsJSON: wkErrorsJSON
             )
         }.value
-        fullDiagReport = report
+
+        // Merge Swift-side datastore_audit, wkwebview_live_probe, and navigation_hints
+        // right into the Go-generated JSON report for a single copy-pasteable report.
+        if let data = baseJSON.data(using: .utf8),
+           var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        {
+            obj["datastore_audit"] = ProxyDataStoreManager.shared.auditSnapshot(effectiveUserAgent: probeSuite.effectiveUserAgent)
+            obj["wkwebview_live_probe"] = probeSuite.results
+            obj["navigation_hints"] = navigationHints
+            if let merged = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+               let text = String(data: merged, encoding: .utf8)
+            {
+                fullDiagReport = text
+                return
+            }
+        }
+        fullDiagReport = baseJSON
     }
 
     func clearWebsiteData() {
-        let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
-        WKWebsiteDataStore.default().removeData(ofTypes: dataTypes, modifiedSince: .distantPast) {
-            Task { @MainActor in
-                self.lastSyncAlert = "已清除浏览器缓存与 Cookie"
-            }
+        Task {
+            await ProxyDataStoreManager.shared.clearWebsiteData()
+            self.lastSyncAlert = "已清除隔离 DataStore 缓存与 Cookie"
         }
     }
 
@@ -611,32 +651,88 @@ final class AppController: ObservableObject {
 }
 
 @MainActor
-private final class LocalMITMProbeRunner: NSObject, WKNavigationDelegate {
-    static let shared = LocalMITMProbeRunner()
+private final class WKWebViewLiveProbeRunner: NSObject, WKNavigationDelegate {
+    static let shared = WKWebViewLiveProbeRunner()
+
+    struct SuiteResult {
+        let effectiveUserAgent: String
+        let results: [[String: Any]]
+    }
 
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<NSError?, Never>?
     private var timeoutTask: Task<Void, Never>?
 
-    func runPing() async -> NSError? {
-        guard let url = URL(string: "https://diag.cealer.local/ping") else {
-            return nil
-        }
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = WKWebsiteDataStore.default()
-        config.applicationNameForUserAgent = "Version/18.0 Safari/605.1.15"
+    func runSuite() async -> SuiteResult {
+        let config = ProxyDataStoreManager.shared.makeConfiguration(desktopMode: true)
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = self
+        wv.customUserAgent = nil
         self.webView = wv
 
+        var results: [[String: Any]] = []
+        let targets = [
+            "https://diag.cealer.local/ping",
+            "https://diag.cealer.local/cookies",
+            "https://github.com/",
+        ]
+
+        var effectiveUA = ""
+        for target in targets {
+            let start = Date()
+            let err = await loadOnce(urlString: target, in: wv, timeoutSec: target.contains("diag.cealer.local") ? 4 : 8)
+            let rttMS = Int(Date().timeIntervalSince(start) * 1000)
+
+            var entry: [String: Any] = [
+                "url": target,
+                "ok": err == nil,
+                "rtt_ms": rttMS,
+            ]
+            if let err {
+                entry["error_domain"] = err.domain
+                entry["error_code"] = err.code
+                entry["error"] = err.localizedDescription
+            } else {
+                if effectiveUA.isEmpty {
+                    if let ua = try? await wv.evaluateJavaScript("navigator.userAgent") as? String {
+                        effectiveUA = ua
+                    }
+                }
+                if target.hasSuffix("/cookies") {
+                    if let cookies = try? await wv.evaluateJavaScript("document.cookie") as? String {
+                        entry["document_cookie"] = cookies
+                    }
+                }
+            }
+            results.append(entry)
+        }
+
+        if effectiveUA.isEmpty {
+            if let ua = try? await wv.evaluateJavaScript("navigator.userAgent") as? String {
+                effectiveUA = ua
+            }
+        }
+        wv.stopLoading()
+        self.webView = nil
+        return SuiteResult(effectiveUserAgent: effectiveUA, results: results)
+    }
+
+    private func loadOnce(urlString: String, in wv: WKWebView, timeoutSec: Double) async -> NSError? {
+        guard let url = URL(string: urlString) else {
+            return NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL, userInfo: [NSLocalizedDescriptionKey: "bad url"])
+        }
         return await withCheckedContinuation { cont in
             self.continuation = cont
             self.timeoutTask?.cancel()
             self.timeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                self?.finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, userInfo: [NSLocalizedDescriptionKey: "diag.cealer.local/ping timed out"]))
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSec * 1_000_000_000))
+                self?.finish(error: NSError(
+                    domain: NSURLErrorDomain,
+                    code: NSURLErrorTimedOut,
+                    userInfo: [NSLocalizedDescriptionKey: "\(urlString) timed out"]
+                ))
             }
-            wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4))
+            wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSec))
         }
     }
 
@@ -645,8 +741,6 @@ private final class LocalMITMProbeRunner: NSObject, WKNavigationDelegate {
         timeoutTask = nil
         let cont = continuation
         continuation = nil
-        webView?.stopLoading()
-        webView = nil
         cont?.resume(returning: error)
     }
 

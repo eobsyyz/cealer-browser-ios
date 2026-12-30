@@ -30,6 +30,14 @@ func NewTLSRecordSplitConn(conn net.Conn) *TLSRecordSplitConn {
 	}
 }
 
+// CloseWrite forwards TCP half-close to the underlying connection when supported.
+func (c *TLSRecordSplitConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 func (c *TLSRecordSplitConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	if c.splitDone || len(b) < 5 || b[0] != 0x16 {

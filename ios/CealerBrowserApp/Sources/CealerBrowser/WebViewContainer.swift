@@ -15,16 +15,7 @@ struct WebViewContainer: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        if controller.proxyPort > 0 {
-            controller.configureSharedWebDataStoreProxy(port: controller.proxyPort)
-        }
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = WKWebsiteDataStore.default()
-        config.allowsInlineMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
-        config.applicationNameForUserAgent = "Version/18.0 Safari/605.1.15"
-        config.defaultWebpagePreferences.preferredContentMode = desktopMode ? .desktop : .mobile
+        let config = ProxyDataStoreManager.shared.makeConfiguration(desktopMode: desktopMode)
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -199,11 +190,22 @@ struct WebViewContainer: UIViewRepresentable {
             }
             let scheme = (url.scheme ?? "").lowercased()
             switch scheme {
-            case "http", "https", "about", "blob", "data", "javascript", "":
+            case "http", "https", "about", "data", "blob", "":
+                if let host = url.host?.lowercased(),
+                   host.contains("google."),
+                   url.path == "/url",
+                   let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                   let target = comps.queryItems?.first(where: { $0.name == "q" || $0.name == "url" })?.value
+                {
+                    let targetHost = URL(string: target)?.host ?? target
+                    Task { @MainActor in
+                        self.controller?.recordNavigationHint("Google redirect: \(host) -> \(targetHost)")
+                    }
+                }
                 decisionHandler(.allow)
             default:
-                // Ignore custom app-launch schemes (e.g. intent://, googleapp://, twitter://)
-                // so redirects do not trigger NSURLErrorUnsupportedURL (-1002) and replace the page.
+                // Cancel non-web app-launch schemes (e.g. intent://, googleapp://, twitter://)
+                // so redirects do not trigger NSURLErrorUnsupportedURL (-1002).
                 decisionHandler(.cancel)
             }
         }
@@ -222,8 +224,7 @@ struct WebViewContainer: UIViewRepresentable {
                 return
             }
 
-            // Accept ONLY certificates validly signed by this app's own locally generated Root CA.
-            // Passthrough sites with untrusted/expired/forged certs stay rejected by default handling.
+            // Accept certificates anchored to this app's Root CA (SecTrustSetAnchorCertificatesOnly = false).
             if CoreBridge.isTrustSignedByLocalCA(serverTrust) {
                 completionHandler(.useCredential, URLCredential(trust: serverTrust))
             } else {
@@ -231,7 +232,23 @@ struct WebViewContainer: UIViewRepresentable {
             }
         }
 
-        // MARK: - Real OAuth / Login Popups (preserves window.opener & postMessage)
+        // MARK: - Real OAuth / Login Popups (reuses passed-in configuration directly)
+
+        private func isOAuthOrLoginPopupURL(_ url: URL?) -> Bool {
+            guard let url else { return true }
+            let host = (url.host ?? "").lowercased()
+            let path = url.path.lowercased()
+            if host == "accounts.google.com" || host == "accounts.youtube.com" || (host.hasSuffix(".google.com") && path.contains("login")) {
+                return true
+            }
+            if host == "github.com" && (path.hasPrefix("/login") || path.hasPrefix("/sessions")) {
+                return true
+            }
+            if host == "x.com" || host == "twitter.com" || host == "api.x.com" {
+                return path.contains("oauth") || path.contains("login") || path.contains("flow")
+            }
+            return path.contains("oauth") || path.contains("authorize") || path.contains("signin")
+        }
 
         func webView(
             _ webView: WKWebView,
@@ -239,11 +256,20 @@ struct WebViewContainer: UIViewRepresentable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            // Preserve true popup window lifecycle for OAuth / Google / X / GitHub sign-in & CAPTCHA.
-            configuration.websiteDataStore = WKWebsiteDataStore.default()
-            configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
-            configuration.defaultWebpagePreferences.preferredContentMode = webView.configuration.defaultWebpagePreferences.preferredContentMode
-            let popupWebView = WKWebView(frame: .zero, configuration: configuration)
+            if navigationAction.targetFrame == nil,
+               let reqURL = navigationAction.request.url,
+               !isOAuthOrLoginPopupURL(reqURL)
+            {
+                // Normal target=_blank links (e.g. Google Search results) load directly
+                // inside the same proxy-bound WKWebView to preserve seamless navigation.
+                lastRequestedURL = reqURL.absoluteString
+                webView.load(navigationAction.request)
+                return nil
+            }
+
+            // Directly reuse the system-passed configuration so window.opener,
+            // cookies, and ProxyDataStoreManager's store stay intact for OAuth popups.
+            let popupWebView = WKWebView(frame: webView.bounds, configuration: configuration)
             popupWebView.navigationDelegate = self
             popupWebView.uiDelegate = self
             popupWebView.allowsBackForwardNavigationGestures = true
@@ -361,12 +387,16 @@ struct WebViewContainer: UIViewRepresentable {
             let failingURL = ((nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let displayURL = failingURL.isEmpty ? lastRequestedURL : failingURL
+            let isPopup = popupControllers[ObjectIdentifier(webView)] != nil
+            let delegateBound = (webView.navigationDelegate === self)
             Task { @MainActor in
                 self.controller?.recordWKWebViewError(
                     url: displayURL,
                     domain: nsErr.domain,
                     code: nsErr.code,
-                    message: error.localizedDescription
+                    message: error.localizedDescription,
+                    isPopup: isPopup,
+                    popupDelegateBound: delegateBound
                 )
             }
             let caTrust = CoreBridge.checkSystemCATrust()
@@ -404,7 +434,7 @@ struct WebViewContainer: UIViewRepresentable {
             <p class="code">\(escapeHTML((displayURL.isEmpty ? "" : displayURL + "\n") + error.localizedDescription))\n(\(escapeHTML(nsErr.domain)) \(nsErr.code))</p>
             \(retryHint)
             \(caWarningHTML)
-            <p>排查建议：<br>1. <b>刷新重试</b>：代理现已升级为 Watt++/FastGithub 同款并发多 IP 竞速 + 双模式 SNI（空 SNI 优先，超时自动回退真实 SNI），并记住最快可用线路。<br>2. <b>确认 Root CA 完全信任</b>：前往「设置 → 证书」检查。<br>3. <b>诊断测试</b>：前往「设置 → 诊断」快捷测试 <code>github.com</code> / <code>api.github.com</code> / <code>x.com</code> / <code>gemini.google.com</code> / <code>accounts.google.com</code>。<br>4. 若页面卡在 Google 跳转，可截图本页下方日志发回进一步定位。</p>
+            <p>排查建议：<br>1. <b>运行一键诊断</b>：前往「设置 → 诊断 → 运行一键诊断」查看 <code>datastore_audit</code>、<code>proxy_ingress_stats</code>（<code>raw_connect_ring</code>）和 <code>wkwebview_live_probe</code>。<br>2. <b>确认 Root CA 完全信任</b>：前往「设置 → 证书」检查。</p>
             \(logsHTML)
             </div></body></html>
             """
@@ -422,12 +452,16 @@ struct WebViewContainer: UIViewRepresentable {
             let failingURL = ((nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let displayURL = failingURL.isEmpty ? (webView.url?.absoluteString ?? lastRequestedURL) : failingURL
+            let isPopup = popupControllers[ObjectIdentifier(webView)] != nil
+            let delegateBound = (webView.navigationDelegate === self)
             Task { @MainActor in
                 self.controller?.recordWKWebViewError(
                     url: displayURL,
                     domain: nsErr.domain,
                     code: nsErr.code,
-                    message: error.localizedDescription
+                    message: error.localizedDescription,
+                    isPopup: isPopup,
+                    popupDelegateBound: delegateBound
                 )
             }
         }

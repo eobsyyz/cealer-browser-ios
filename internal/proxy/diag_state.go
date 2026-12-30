@@ -72,19 +72,42 @@ type ConnectTraceEntry struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-const maxConnectTraceLen = 30
+// RawConnectEvent records every CONNECT from the very first line of entry
+// regardless of whether it matched a rule, took MITM, or took TUNNEL_DIRECT.
+type RawConnectEvent struct {
+	id           uint64
+	Timestamp    string `json:"ts"`
+	HostPort     string `json:"host_port"`
+	MatchedRule  string `json:"matched_rule"` // rule group name or "NONE"
+	Mode         string `json:"mode"`         // "MITM" | "TUNNEL_DIRECT" | "LOCAL_DIAG"
+	TargetIP     string `json:"target_ip"`
+	UpstreamSNI  string `json:"upstream_sni"`
+	ClientTLSErr string `json:"client_tls_err"`
+	UpstreamErr  string `json:"upstream_err"`
+	HTTPStatus   int    `json:"http_status"`
+}
+
+const (
+	maxConnectTraceLen = 30
+	maxRawConnectRing  = 50
+)
 
 var (
 	diagMu             sync.Mutex
 	failedEvents       []failedHostEvent
 	googleLoginTrace   []GoogleLoginTraceEntry
 	connectTrace       []ConnectTraceEntry
+	rawConnectRing     []RawConnectEvent
+	rawConnectSeq      uint64
 	lastLocalMITMProbe LocalMITMLeafInfo
 
+	totalAcceptedConns      atomic.Int64
 	totalConnectRequests    atomic.Uint64
 	altSvcStrippedCount     atomic.Uint64
 	responsesWithSetCookie  atomic.Uint64
 	multiSetCookieResponses atomic.Uint64
+
+	directSplitFallbackEnabled atomic.Bool
 
 	// Sticky GFE IP state: pin one lowest-latency working GFE IP per session,
 	// rotating ONLY on dial/handshake failure or 302 -> /sorry/index.
@@ -93,6 +116,77 @@ var (
 	stickyGFEIndex  int
 	stickyGFELatMap = make(map[string]time.Duration)
 )
+
+func init() {
+	directSplitFallbackEnabled.Store(true)
+}
+
+// SetDirectSplitFallback controls whether unmatched port-443 DIRECT tunnels
+// retry with TCP-level TLSRecordSplitConn on early reset/timeout.
+func SetDirectSplitFallback(enabled bool) {
+	directSplitFallbackEnabled.Store(enabled)
+}
+
+// DirectSplitFallbackEnabled reports whether unmatched DIRECT TLS split retry is enabled.
+func DirectSplitFallbackEnabled() bool {
+	return directSplitFallbackEnabled.Load()
+}
+
+// IncAcceptedConns increments the Accept()-layer connection counter.
+func IncAcceptedConns() {
+	totalAcceptedConns.Add(1)
+}
+
+// TotalAcceptedConns returns the total number of TCP connections accepted by the proxy listener.
+func TotalAcceptedConns() int64 {
+	return totalAcceptedConns.Load()
+}
+
+// AppendRawConnect creates a RawConnectEvent at CONNECT entry and returns a
+// thread-safe update callback so the handler fills outcome fields on finish.
+func AppendRawConnect(hostPort string) func(func(*RawConnectEvent)) {
+	diagMu.Lock()
+	rawConnectSeq++
+	id := rawConnectSeq
+	ev := RawConnectEvent{
+		id:          id,
+		Timestamp:   time.Now().Format("15:04:05"),
+		HostPort:    hostPort,
+		MatchedRule: "NONE",
+		Mode:        "TUNNEL_DIRECT",
+	}
+	rawConnectRing = append(rawConnectRing, ev)
+	if len(rawConnectRing) > maxRawConnectRing {
+		rawConnectRing = append([]RawConnectEvent(nil), rawConnectRing[len(rawConnectRing)-maxRawConnectRing:]...)
+	}
+	diagMu.Unlock()
+	return func(fn func(*RawConnectEvent)) {
+		if fn == nil {
+			return
+		}
+		diagMu.Lock()
+		for i := len(rawConnectRing) - 1; i >= 0; i-- {
+			if rawConnectRing[i].id == id {
+				fn(&rawConnectRing[i])
+				break
+			}
+		}
+		diagMu.Unlock()
+	}
+}
+
+// SnapshotRawConnectRing returns total accepted conns and the last limit raw CONNECT events.
+func SnapshotRawConnectRing(limit int) (int64, []RawConnectEvent) {
+	diagMu.Lock()
+	src := rawConnectRing
+	if limit > 0 && len(src) > limit {
+		src = src[len(src)-limit:]
+	}
+	out := make([]RawConnectEvent, len(src))
+	copy(out, src)
+	diagMu.Unlock()
+	return totalAcceptedConns.Load(), out
+}
 
 // RecordConnectTrace appends a CONNECT lifecycle event to the diagnostic buffer.
 func RecordConnectTrace(host, port, mode, detail string) {

@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag to stamp into the IPA (e.g. v1.4.1)"
+        description: "Version tag to stamp into the IPA (e.g. v1.5.0)"
         type: string
         required: false
-        default: "v1.4.1"
+        default: "v1.5.0"
 
 concurrency:
   group: build-ipa-${{ github.ref }}
@@ -62,7 +62,7 @@ jobs:
 
       - name: Build and package IPA
         env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.4.0' }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.5.0' }}
         run: |
           rm -rf dist
           ./scripts/package_ipa.sh "$TAG"
@@ -86,24 +86,20 @@ jobs:
 
             **无 VPN 权限（No NetworkExtension / No AppGroup），免费 Apple ID 可直接用 Sideloadly 自签安装！**
 
-            #### 本次更新
-            1. **彻底解耦 WKWebView `-1200` 与上游连接错误**：
-               - MITM 流程改为收到 `CONNECT` → `200` 后**先完成本地客户端 TLS 握手**（`NextProtos` 锁定 `["http/1.1"]`），再连接上游；上游失败直接返回标准 `HTTP/1.1 502 Bad Gateway`（附真实错误文本）。
-               - 叶证书有效期设为 180 天（`< 398` 天），附带 `[leafDER, rootCADER]` 与完整 `SAN` / `EKU` / `BasicConstraints`。
-               - 所有 MITM 响应强制剔除 `Alt-Svc`，并逐条 `Add` 拷贝响应头（完整保留多条 `Set-Cookie`）。
-               - Swift `createWebViewWith` 直接复用传入 `configuration` 并绑定相同 delegate；`didReceive challenge` 使用 `SecTrustSetAnchorCertificatesOnly(false)`。
-            2. **GitHub 传输策略升级（TLS Record Split）**：
-               - 新增 `TLSRecordSplitConn`：启用 `TCP_NODELAY`，将首次 TLS ClientHello 在 SNI 字段中间拆分为 2 个合法 TLS Handshake Record（间隔 2ms）。
-               - 主站组（`github.com` / `api.github.com` / `gist.github.com` / `codeload.github.com` / `uploads.github.com` / `collector.github.com`）：优先亚太 Anycast（`20.205.243.166`, `20.27.177.113`, `20.200.245.247`）+ `140.82.x`，走**真实 SNI + Record Split** 并禁用上游 H2。
-               - Fastly 静态资源组（`github.githubassets.com`、`*.githubusercontent.com`）：独立 Fastly Anycast 池 + 空 SNI。
-            3. **补齐 Google / Gemini 登录域名 & GFE Sticky IP**：
-               - 新增 `accounts.youtube.com`、`*.clients6.google.com`、`clients1~6.google.com`、`ogs.google.com`、`play.google.com`、`myaccount.google.com`、`gds.google.com`、`apis.google.com`、`content.googleapis.com`、`*.withgoogle.com`、`gvt1~3.com`、`*.ggpht.com`、`*.recaptcha.net`。
-               - GFE 启用会话级 **Sticky IP**（仅在连接失败或 `302 -> /sorry/index` 时轮换）并禁用上游 HTTP/2（防 `421 Misdirected Request`）。
-            4. **WKWebView Safari UA & 跳转防护**：
-               - 设置 `applicationNameForUserAgent = "Version/18.0 Safari/605.1.15"`（保留 `customUserAgent = nil` 与 `.desktop`）。
-               - `decidePolicyFor` 拦截非 `http`/`https`/`about`/`data`/`blob` scheme。
-            5. **内置「一键诊断（5 秒定位）」**：
-               - 内置本地虚拟域名 `diag.cealer.local`（`/ping` 与双 `Set-Cookie` `/cookies`）。
-               - 一键输出并复制全部 7 项诊断字段：`local_mitm_probe`、`github_transport_matrix`、`gfe_endpoint_health`、`unmatched_or_failed_hosts`、`header_cookie_audit`、`google_login_trace`、`wkwebview_errors`。
+            #### 本次全面重构（v1.5.0）
+            1. **彻底废弃 `WKWebsiteDataStore.default()`，新建隔离 `ProxyDataStoreManager`**：
+               - 使用固定专属 UUID `WKWebsiteDataStore(forIdentifier:)`，避开 `.default()` 残留的历史 HSTS/QUIC/旧端口连接池绕过代理问题。
+               - 设置 `allowFailover = false`、`excludedDomains = []`，经 `NWConnection` TCP 探活与 150ms XPC 同步后才放行 `isProxyReady = true` 渲染任何 `WKWebView`。
+            2. **Go 代理固定首选端口与全量入口探针**：
+               - 优先监听 `127.0.0.1:18080`（占用时顺延 `18081..18099`，最后回退 `:0`）。
+               - `Accept()` 第一行递增 `total_accepted_conns`；`CONNECT` 入口写入 `raw_connect_ring`（最近 50 条，含 `matched_rule`、`mode`、`target_ip`、`upstream_sni`、`client_tls_err`、`upstream_err`、`http_status`）。
+            3. **GitHub 全组升级 `real_sni_record_split` + Google/Gemini 粘性 GFE**：
+               - GitHub 主站（含 `education.github.com` / `status.github.com`）与 Fastly 静态资源组均优先走 **真实 SNI + `TLSRecordSplitConn`**。
+               - 未命中规则的 `DIRECT` 443 透传默认开启纯 TCP 层 `TLSRecordSplitConn`（不解密、不破坏证书校验），大幅提升 Google 搜索跳转外链连通率。
+               - 启动时异步并发测速 `gfeIPPool` 自动锁定延迟最低且无 `/sorry/index` 的 `sticky_gfe_ip`。
+            4. **弹窗、跳转与 `v1.5.0` 一键诊断升级**：
+               - `createWebViewWith` 将普通 `target="_blank"` 直接在当前 Proxy-bound `WKWebView` 内加载；登录 OAuth 弹窗直接复用系统传入 `configuration` 并绑定同款 delegate。
+               - 新增 `Google (无跳区)` (`https://www.google.com/ncr`) 快捷书签与 `/url?q=` 跳转日志。
+               - 诊断报告新增 `datastore_audit`、`proxy_ingress_stats`（`total_accepted_conns` + `raw_connect_ring`）与同款 DataStore 的 `wkwebview_live_probe`（依次探测 `diag.cealer.local/ping`、`/cookies`、`github.com`）。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

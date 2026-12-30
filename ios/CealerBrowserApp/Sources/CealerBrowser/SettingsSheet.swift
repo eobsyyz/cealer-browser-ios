@@ -398,8 +398,8 @@ struct SettingsSheet: View {
 
     @ViewBuilder
     private var diagnosticsSection: some View {
-        Section("一键诊断（5 秒定位）") {
-            Text("自动探测本地 diag.cealer.local（证书链/ALPN/多 Set-Cookie）、GitHub 三模式传输矩阵、GFE Sticky IP 健康度、最近 60s 未匹配/失败域名、Google 登录轨迹与 WKWebView 错误。")
+        Section("一键诊断 v1.5.0（5 秒定位）") {
+            Text("自动探测隔离 UUID DataStore 审计、Go Accept()/raw_connect_ring 入口统计、同款 WKWebView 连续探针（diag.cealer.local/ping、/cookies、github.com）、GitHub 三模式矩阵、Sticky GFE IP 与 Google 登录轨迹。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 

@@ -98,6 +98,7 @@ type ProxyServer struct {
 	githubReaderPoolSize int
 	githubReaderPool     sync.Pool
 	internPort           string // optional override for tests; empty defaults to "443"
+	preferFixedPort      bool   // when true and Port == 0, tries 18080..18099 before falling back to :0
 
 	shutdownOnce   sync.Once
 	shutdownCtx    context.Context
@@ -523,18 +524,51 @@ func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout tim
 	return DialOutbound(dialCtx, baseDialer, upstream, addr, timeout)
 }
 
+type countingListener struct {
+	net.Listener
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		IncAcceptedConns()
+	}
+	return c, err
+}
+
+// SetPreferFixedPort configures Listen() to try 18080..18099 before falling
+// back to an ephemeral :0 port when Config.Server.Port == 0.
+func (s *ProxyServer) SetPreferFixedPort(enabled bool) {
+	s.preferFixedPort = enabled
+}
+
 // Listen binds the configured address/port, records the actual port (which
 // matters when Config.Server.Port == 0 asks for an auto-picked one), and
 // prepares the http.Server. It returns once the listener is ready, so callers
 // know the real port before serving begins. It does not block.
 func (s *ProxyServer) Listen() error {
-	addr := net.JoinHostPort(s.Config.Server.Address, strconv.Itoa(s.Config.Server.Port))
 	lc := keepalive.NewNoKeepAliveListenConfig()
-	ln, err := lc.Listen(context.Background(), "tcp", addr)
-	if err != nil {
-		return err
+	var (
+		ln  net.Listener
+		err error
+	)
+	if s.Config.Server.Port == 0 && s.preferFixedPort {
+		for p := 18080; p <= 18099; p++ {
+			candidate := net.JoinHostPort(s.Config.Server.Address, strconv.Itoa(p))
+			ln, err = lc.Listen(context.Background(), "tcp", candidate)
+			if err == nil {
+				break
+			}
+		}
 	}
-	s.listener = ln
+	if ln == nil {
+		addr := net.JoinHostPort(s.Config.Server.Address, strconv.Itoa(s.Config.Server.Port))
+		ln, err = lc.Listen(context.Background(), "tcp", addr)
+		if err != nil {
+			return err
+		}
+	}
+	s.listener = &countingListener{Listener: ln}
 	s.startTime.CompareAndSwap(0, time.Now().UnixNano())
 	if s.Config.Server.Port == 0 {
 		s.Config.Server.Port = ln.Addr().(*net.TCPAddr).Port
@@ -771,6 +805,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		host = r.Host
 		port = "443"
 	}
+	updateRaw := AppendRawConnect(net.JoinHostPort(host, port))
 	RecordConnectTrace(host, port, "connect", r.RemoteAddr)
 	logger.Client().Info("CONNECT received", "host", host, "port", port)
 
@@ -779,6 +814,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logger.Client().Warn("hijack failed", "host", host, "error", err)
 		RecordConnectTrace(host, port, "hijack_err", err.Error())
+		updateRaw(func(ev *RawConnectEvent) { ev.UpstreamErr = "hijack: " + err.Error() })
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -794,6 +830,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// 2. Respond 200 OK to client
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		RecordConnectTrace(host, port, "write_200_err", err.Error())
+		updateRaw(func(ev *RawConnectEvent) { ev.ClientTLSErr = "write 200: " + err.Error() })
 		clientConn.Close()
 		return
 	}
@@ -805,7 +842,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		src = r.Header.Get("X-Snirect-Src")
 	}
 
-	s.handleConn(r.Context(), clientConn, host, port, r.RemoteAddr, uid, src, true)
+	s.handleConnWithTrace(r.Context(), clientConn, host, port, r.RemoteAddr, uid, src, true, updateRaw)
 }
 
 // HandleTransparentConn handles an in-process raw TCP connection (such as a
@@ -853,8 +890,22 @@ func (s *ProxyServer) HandleTransparentConn(clientConn net.Conn, dstHost, dstPor
 // host, upstream dial (returning HTTP 502 Bad Gateway on failure), and
 // HTTP/1.1 forwarding pipeline. It always closes clientConn before returning.
 func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host, port, clientAddr string, uid int, src string, isHTTPConnect bool) {
+	s.handleConnWithTrace(ctx, clientConn, host, port, clientAddr, uid, src, isHTTPConnect, nil)
+}
+
+// handleConnWithTrace runs the shared post-hijack SNI peeking, client-first MITM TLS
+// handshake (NextProtos locked to ["http/1.1"]), diag.cealer.local virtual
+// host, upstream dial (returning HTTP 502 Bad Gateway on failure), and
+// HTTP/1.1 forwarding pipeline. It always closes clientConn before returning.
+func (s *ProxyServer) handleConnWithTrace(ctx context.Context, clientConn net.Conn, host, port, clientAddr string, uid int, src string, isHTTPConnect bool, updateRaw func(func(*RawConnectEvent))) {
 	s.activeConns.Add(1)
 	defer s.activeConns.Add(-1)
+
+	rawUpdate := func(fn func(*RawConnectEvent)) {
+		if updateRaw != nil {
+			updateRaw(fn)
+		}
+	}
 
 	// 3. Determine if we should intercept (MITM). Transparent flows carry a
 	//    bare address, so the hostname rules are keyed on the ClientHello SNI:
@@ -873,25 +924,37 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 				return
 			}
 			s.passthroughHits.Add(1)
+			rawUpdate(func(ev *RawConnectEvent) { ev.Mode = "TUNNEL_DIRECT"; ev.MatchedRule = "NONE" })
 			RecordUnmatchedOrFailedHost(host, "direct", "")
-			s.directTunnel(ctx, replay, host, port)
+			s.directTunnelWithTrace(ctx, replay, host, port, rawUpdate)
 			return
 		}
 		if !s.shouldIntercept(sni, port) {
 			s.passthroughHits.Add(1)
+			rawUpdate(func(ev *RawConnectEvent) { ev.Mode = "TUNNEL_DIRECT"; ev.MatchedRule = "NONE" })
 			RecordUnmatchedOrFailedHost(sni, "direct", "")
-			s.directTunnel(ctx, replay, host, port)
+			s.directTunnelWithTrace(ctx, replay, host, port, rawUpdate)
 			return
 		}
 		effectiveHost = sni
 	} else if !s.shouldIntercept(host, port) {
 		s.passthroughHits.Add(1)
+		rawUpdate(func(ev *RawConnectEvent) { ev.Mode = "TUNNEL_DIRECT"; ev.MatchedRule = "NONE" })
 		RecordUnmatchedOrFailedHost(host, "direct", "")
-		s.directTunnel(ctx, clientConn, host, port)
+		s.directTunnelWithTrace(ctx, clientConn, host, port, rawUpdate)
 		return
 	}
 
 	s.mitmHits.Add(1)
+	matchedGroup := classifyRuleGroup(effectiveHost)
+	rawUpdate(func(ev *RawConnectEvent) {
+		ev.MatchedRule = matchedGroup
+		if matchedGroup == "LOCAL_DIAG" {
+			ev.Mode = "LOCAL_DIAG"
+		} else {
+			ev.Mode = "MITM"
+		}
+	})
 
 	// 4. Complete the LOCAL client MITM TLS handshake FIRST with NextProtos
 	// explicitly locked to ["http/1.1"]. Never dial upstream before the client
@@ -920,6 +983,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 	err := tlsClientConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
+		rawUpdate(func(ev *RawConnectEvent) { ev.ClientTLSErr = truncateDiag(err.Error(), 120) })
 		RecordConnectTrace(effectiveHost, port, "client_tls_err", err.Error())
 		if errors.Is(err, errSinkholeIP) || isExpectedClientHandshakeAbort(err) {
 			logger.Client().Debug("client TLS handshake aborted", "host", effectiveHost, "error", err)
@@ -940,6 +1004,11 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 
 	// 5. Built-in local diagnostic virtual host (never dials upstream).
 	if normalizeFallbackHost(host) == diagVirtualHost || normalizeFallbackHost(clientSNI) == diagVirtualHost {
+		rawUpdate(func(ev *RawConnectEvent) {
+			ev.Mode = "LOCAL_DIAG"
+			ev.MatchedRule = "LOCAL_DIAG"
+			ev.HTTPStatus = 200
+		})
 		RecordConnectTrace(clientSNI, port, "diag", "local")
 		s.serveDiagVirtualHost(tlsClientConn)
 		return
@@ -953,6 +1022,11 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 
 	remoteConn, effectiveSNI, alreadyVerified, err := s.connectToRemoteVerified(ctx, host, port, clientAddr, clientSNI, targetSNI, offer)
 	if err != nil {
+		rawUpdate(func(ev *RawConnectEvent) {
+			ev.UpstreamSNI = effectiveSNI
+			ev.UpstreamErr = truncateDiag(err.Error(), 140)
+			ev.HTTPStatus = http.StatusBadGateway
+		})
 		RecordConnectTrace(clientSNI, port, "upstream_err", err.Error())
 		RecordUnmatchedOrFailedHost(clientSNI, "failed", err.Error())
 		if isGFEHost(clientSNI) {
@@ -980,6 +1054,12 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 		}
 		certErr := fmt.Errorf("upstream certificate rejected (%s)", certInfo)
 		logger.Upstream().Warn("upstream certificate rejected", "host", host, "target_sni", effectiveSNI, "cert_info", certInfo)
+		rawUpdate(func(ev *RawConnectEvent) {
+			ev.TargetIP = remoteIPFromConn(remoteConn)
+			ev.UpstreamSNI = effectiveSNI
+			ev.UpstreamErr = truncateDiag(certErr.Error(), 140)
+			ev.HTTPStatus = http.StatusBadGateway
+		})
 		RecordConnectTrace(clientSNI, port, "upstream_err", certErr.Error())
 		RecordUnmatchedOrFailedHost(clientSNI, "failed", certErr.Error())
 		_ = remoteConn.Close()
@@ -991,6 +1071,10 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 	}
 
 	remoteIP := remoteIPFromConn(remoteConn)
+	rawUpdate(func(ev *RawConnectEvent) {
+		ev.TargetIP = remoteIP
+		ev.UpstreamSNI = effectiveSNI
+	})
 	RecordConnectTrace(clientSNI, port, "ok", fmt.Sprintf("ip=%s sni=%q", remoteIP, effectiveSNI))
 	logger.Upstream().Debug("tls tunnel established", "host", host, "remote_ip", remoteIP, "alpn", remoteConn.ConnectionState().NegotiatedProtocol)
 
@@ -998,7 +1082,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 	//    via Add, splices WebSocket 101, interns GitHub codeload redirects, traces
 	//    Google login hops & rotates Sticky GFE on /sorry/index).
 	if isHTTPConnect || (matchedHook != nil && matchedHook.interceptsH1()) {
-		s.serveMITMHTTP1(tlsClientConn, remoteConn, clientSNI, clientAddr, remoteIP, matchedHook, ctx)
+		s.serveMITMHTTP1WithTrace(tlsClientConn, remoteConn, clientSNI, clientAddr, remoteIP, matchedHook, ctx, rawUpdate)
 		return
 	}
 	s.tunnel(tlsClientConn, remoteConn)
@@ -1232,18 +1316,40 @@ func (s *ProxyServer) verifyServerCert(conn TLSConnection, hostname, targetSNI s
 }
 
 func (s *ProxyServer) directTunnel(ctx context.Context, clientConn net.Conn, host, port string) {
+	s.directTunnelWithTrace(ctx, clientConn, host, port, nil)
+}
+
+func (s *ProxyServer) directTunnelWithTrace(ctx context.Context, clientConn net.Conn, host, port string, updateRaw func(func(*RawConnectEvent))) {
 	var clientAddr string
 	if ra := clientConn.RemoteAddr(); ra != nil {
 		clientAddr = ra.String()
 	}
 	remoteConn, _, _, err := s.dialUpstream(ctx, host, port, clientAddr)
 	if err != nil {
+		if updateRaw != nil {
+			updateRaw(func(ev *RawConnectEvent) {
+				ev.UpstreamErr = truncateDiag(err.Error(), 140)
+			})
+		}
+		RecordUnmatchedOrFailedHost(host, "failed", err.Error())
 		clientConn.Close()
 		return
 	}
+	if updateRaw != nil {
+		ip := remoteIPFromConn(remoteConn)
+		updateRaw(func(ev *RawConnectEvent) {
+			ev.TargetIP = ip
+		})
+	}
+
+	var wireRemote net.Conn = remoteConn
+	if s.dialOutboundOverride == nil && port == "443" && DirectSplitFallbackEnabled() {
+		// Pure TCP-level TLS ClientHello record split (no MITM, preserves real cert check).
+		wireRemote = NewTLSRecordSplitConn(remoteConn)
+	}
 
 	logger.Upstream().Debug("direct tunnel established", "host", host)
-	s.tunnel(clientConn, remoteConn)
+	s.tunnel(clientConn, wireRemote)
 }
 
 // tunnelIdle is how long a tunneled connection may sit with no bytes before
