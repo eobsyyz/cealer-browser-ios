@@ -18,6 +18,9 @@ struct SettingsSheet: View {
     private let quickTestHosts = [
         "github.com",
         "github.githubassets.com",
+        "www.xvideos.com",
+        "cdn77-vid.xvideos-cdn.com",
+        "translate.googleapis.com",
         "x.com",
         "pbs.twimg.com",
         "t.co",
@@ -369,6 +372,32 @@ struct SettingsSheet: View {
 
     @ViewBuilder
     private var browserSection: some View {
+        Section {
+            Toggle("外语网页自动翻译（免 Key · GFE 直连）", isOn: Binding(
+                get: { controller.settings.autoTranslateEnabled },
+                set: {
+                    controller.settings.autoTranslateEnabled = $0
+                    controller.settings.save()
+                }
+            ))
+
+            Picker("翻译目标语言", selection: Binding(
+                get: { controller.settings.translateTargetLang },
+                set: {
+                    controller.settings.translateTargetLang = $0
+                    controller.settings.save()
+                }
+            )) {
+                ForEach(PageTranslator.supportedTargetLanguages, id: \.code) { item in
+                    Text(item.label).tag(item.code)
+                }
+            }
+        } header: {
+            Text("自动网页翻译")
+        } footer: {
+            Text("开启后访问外语网页时会自动检测语言并无损翻译可见文案（自动跳过代码块），也可随时点击地址栏「译」图标一键切换译文/原文。")
+        }
+
         Section("浏览偏好") {
             Toggle("默认使用桌面版网页（推荐 iPad mini 8）", isOn: Binding(
                 get: { controller.settings.desktopMode },
@@ -416,7 +445,7 @@ struct SettingsSheet: View {
 
     @ViewBuilder
     private var diagnosticsSection: some View {
-        Section("一键诊断 v1.6.0（5 秒定位）") {
+        Section("一键诊断 v1.7.0（5 秒定位）") {
             Text("自动探测系统 SecPolicyCreateSSL 真实信任审计、InspectConn TLS 字节探针（区分 ClientHello 未发出 vs 收到证书后拒签）、隔离 DataStore 审计、WKWebView 连续探针（diag.cealer.local、github.com、gemini.google.com）与 GitHub/GFE 矩阵。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)

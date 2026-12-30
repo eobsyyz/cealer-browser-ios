@@ -5,14 +5,15 @@ struct DirectoryView: View {
     @ObservedObject var controller: AppController
     @State private var searchText: String = ""
     @State private var selectedCategory: String = "全部"
+    @State private var cachedEntries: [RuleCatalogEntry] = []
 
     private let categoryOrder = [
         "全部", "开发与工具", "插画与媒体", "知识与资讯", "社交与社区", "搜索与AI", "影音与游戏", "云盘与服务", "其他网站",
     ]
 
-    private var filteredEntries: [RuleCatalogEntry] {
+    private func recomputeFilteredEntries() {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return controller.catalog.entries.filter { entry in
+        cachedEntries = controller.catalog.entries.filter { entry in
             if selectedCategory != "全部" && entry.category != selectedCategory {
                 return false
             }
@@ -22,6 +23,7 @@ struct DirectoryView: View {
                 || (entry.host ?? "").lowercased().contains(q)
                 || entry.category.lowercased().contains(q)
                 || (q.contains("gmail") && entry.domain == "mail.google.com")
+                || (q == "xv" && (entry.domain.contains("xvideos") || entry.pattern.contains("xvideos")))
         }
     }
 
@@ -39,7 +41,22 @@ struct DirectoryView: View {
             }
             .padding(18)
         }
+        .scrollDismissesKeyboard(.immediately)
         .background(Color(uiColor: .systemGroupedBackground))
+        .onAppear {
+            recomputeFilteredEntries()
+        }
+        .onChange(of: searchText) { _, _ in
+            recomputeFilteredEntries()
+        }
+        .onChange(of: selectedCategory) { _, _ in
+            withAnimation(.snappy(duration: 0.2)) {
+                recomputeFilteredEntries()
+            }
+        }
+        .onChange(of: controller.catalog) { _, _ in
+            recomputeFilteredEntries()
+        }
     }
 
     private var headerCard: some View {
@@ -72,22 +89,34 @@ struct DirectoryView: View {
                 .disabled(controller.isSyncingRules)
             }
 
-            HStack(spacing: 12) {
-                statusPill(
-                    icon: controller.proxyRunning ? "bolt.fill" : "bolt.slash",
-                    color: controller.proxyRunning ? .green : .orange,
-                    text: controller.proxyRunning ? "本地代理 :\(controller.proxyPort)" : "代理未启动"
-                )
-                statusPill(
-                    icon: "list.bullet.rectangle",
-                    color: .blue,
-                    text: "Hosts \(controller.catalog.hostsCount) · SNI \(controller.catalog.alterCount)"
-                )
-                statusPill(
-                    icon: controller.catalog.cacheExists ? "checkmark.icloud" : "shippingbox",
-                    color: controller.catalog.cacheExists ? .teal : .secondary,
-                    text: controller.catalog.cacheExists ? "已同步 GitHub 上游" : "当前为内置规则"
-                )
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    statusPill(
+                        icon: controller.proxyRunning ? "bolt.fill" : "bolt.slash",
+                        color: controller.proxyRunning ? .green : .orange,
+                        text: controller.proxyRunning ? "本地代理 :\(controller.proxyPort)" : "代理未启动"
+                    )
+                    statusPill(
+                        icon: "list.bullet.rectangle",
+                        color: .blue,
+                        text: "Hosts \(controller.catalog.hostsCount) · SNI \(controller.catalog.alterCount)"
+                    )
+                    statusPill(
+                        icon: "play.rectangle.on.rectangle.fill",
+                        color: .purple,
+                        text: "XV / CDN77 多路竞速"
+                    )
+                    statusPill(
+                        icon: controller.settings.autoTranslateEnabled ? "character.bubble.fill" : "character.bubble",
+                        color: controller.settings.autoTranslateEnabled ? .indigo : .secondary,
+                        text: controller.settings.autoTranslateEnabled ? "自动翻译已开启" : "支持一键网页翻译"
+                    )
+                    statusPill(
+                        icon: controller.catalog.cacheExists ? "checkmark.icloud" : "shippingbox",
+                        color: controller.catalog.cacheExists ? .teal : .secondary,
+                        text: controller.catalog.cacheExists ? "已同步 GitHub 上游" : "当前为内置规则"
+                    )
+                }
             }
         }
         .padding(16)
@@ -132,6 +161,7 @@ struct DirectoryView: View {
                 HStack(spacing: 10) {
                     ForEach(controller.settings.bookmarks) { bm in
                         Button {
+                            controller.hapticSelection()
                             controller.navigateActiveTab(to: bm.url)
                         } label: {
                             HStack(spacing: 8) {
@@ -158,7 +188,7 @@ struct DirectoryView: View {
     private var catalogSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("规则库全部网站（\(filteredEntries.count)）")
+                Text("规则库全部网站（\(cachedEntries.count)）")
                     .font(.headline)
                 Spacer()
                 HStack(spacing: 6) {
@@ -177,31 +207,39 @@ struct DirectoryView: View {
                 )
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(categoryOrder, id: \.self) { cat in
-                        let selected = selectedCategory == cat
-                        Button {
-                            selectedCategory = cat
-                        } label: {
-                            Text(cat)
-                                .font(.caption.weight(selected ? .semibold : .regular))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule()
-                                        .fill(selected ? Color.accentColor : Color(uiColor: .secondarySystemGroupedBackground))
-                                )
-                                .foregroundStyle(selected ? .white : .primary)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(categoryOrder, id: \.self) { cat in
+                            let selected = selectedCategory == cat
+                            Button {
+                                controller.hapticSelection()
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    selectedCategory = cat
+                                    proxy.scrollTo(cat, anchor: .center)
+                                }
+                            } label: {
+                                Text(cat)
+                                    .font(.caption.weight(selected ? .semibold : .regular))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? Color.accentColor : Color(uiColor: .secondarySystemGroupedBackground))
+                                    )
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                            .id(cat)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
 
             LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(filteredEntries) { entry in
+                ForEach(cachedEntries) { entry in
                     Button {
+                        controller.hapticSelection()
                         controller.navigateActiveTab(to: entry.url)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {

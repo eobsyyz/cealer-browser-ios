@@ -659,6 +659,44 @@ public enum CoreBridge {
         return body.isEmpty ? nil : Data(base64Encoded: body)
     }
 
+    public struct TranslateBatchResult: Codable, Sendable {
+        public let ok: Bool
+        public let translations: [String]?
+        public let detectedLang: String?
+        public let gfeIP: String?
+        public let cacheHits: Int?
+        public let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case ok, translations, error
+            case detectedLang = "detected_lang"
+            case gfeIP = "gfe_ip"
+            case cacheHits = "cache_hits"
+        }
+    }
+
+    public static func translateBatch(texts: [String], targetLang: String) -> TranslateBatchResult {
+        struct Payload: Encodable {
+            let texts: [String]
+            let targetLang: String
+
+            enum CodingKeys: String, CodingKey {
+                case texts
+                case targetLang = "target_lang"
+            }
+        }
+        guard let data = try? JSONEncoder().encode(Payload(texts: texts, targetLang: targetLang)),
+              let jsonStr = String(data: data, encoding: .utf8)
+        else {
+            return TranslateBatchResult(ok: false, translations: nil, detectedLang: nil, gfeIP: nil, cacheHits: nil, error: "编码翻译请求失败")
+        }
+        let raw = withMutableCString(jsonStr) { cReq in
+            takeCString(SnirectTranslateBatch(cReq))
+        }
+        return decode(TranslateBatchResult.self, from: raw)
+            ?? TranslateBatchResult(ok: false, translations: nil, detectedLang: nil, gfeIP: nil, cacheHits: nil, error: "解码翻译响应失败")
+    }
+
     // MARK: - C String Helpers
 
     private static func withMutableCString<T>(_ string: String, _ body: (UnsafeMutablePointer<CChar>) -> T) -> T {

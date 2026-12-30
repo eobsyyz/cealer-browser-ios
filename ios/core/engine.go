@@ -897,3 +897,14 @@ func (e *coreEngine) resetUpstreamRules() string {
 	}
 	return e.reloadRules("")
 }
+
+func (e *coreEngine) translateBatch(reqJSON string) string {
+	var req proxy.TranslateRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return mobilebridge.MarshalJSON(proxy.TranslateResponse{OK: false, Error: err.Error()})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp := proxy.TranslateTexts(ctx, req.Texts, req.TargetLang)
+	return mobilebridge.MarshalJSON(resp)
+}

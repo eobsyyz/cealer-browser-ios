@@ -142,6 +142,11 @@ func SnirectRunFullDiagnostics(caTrustStatus *C.char, appVersion *C.char, wkErro
 	))
 }
 
+//export SnirectTranslateBatch
+func SnirectTranslateBatch(reqJSON *C.char) *C.char {
+	return C.CString(defaultEngine.translateBatch(cToGoString(reqJSON)))
+}
+
 //export SnirectFreeString
 func SnirectFreeString(s *C.char) {
 	if s != nil {

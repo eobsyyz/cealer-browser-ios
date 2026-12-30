@@ -75,6 +75,8 @@ final class ProxyDataStoreManager {
             config.websiteDataStore = store
         }
         config.allowsInlineMediaPlayback = true
+        config.allowsAirPlayForMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.applicationNameForUserAgent = Self.safariUserAgentSuffix

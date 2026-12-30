@@ -115,6 +115,7 @@ public struct BrowserSettings: Codable, Equatable, Sendable {
         BookmarkItem(title: "Steam 社区", url: "https://steamcommunity.com"),
         BookmarkItem(title: "Reddit", url: "https://www.reddit.com"),
         BookmarkItem(title: "AO3", url: "https://archiveofourown.org"),
+        BookmarkItem(title: "XVideos (视频加速)", url: "https://www.xvideos.com"),
     ]
 
     public var autoSyncOnLaunch: Bool = true
@@ -140,6 +141,10 @@ public struct BrowserSettings: Codable, Equatable, Sendable {
     public var appLockEnabled: Bool = false
     public var lockTimeoutSeconds: Int = 0
     public var hideContentInSwitcher: Bool = true
+
+    // Auto webpage translation settings (added in v1.7.0)
+    public var autoTranslateEnabled: Bool = false
+    public var translateTargetLang: String = "zh-CN"
 
     private static let storageKey = "com.cealer.browser.settings.v1"
 
@@ -169,6 +174,8 @@ public struct BrowserSettings: Codable, Equatable, Sendable {
         appLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .appLockEnabled) ?? false
         lockTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .lockTimeoutSeconds) ?? 0
         hideContentInSwitcher = try c.decodeIfPresent(Bool.self, forKey: .hideContentInSwitcher) ?? true
+        autoTranslateEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoTranslateEnabled) ?? false
+        translateTargetLang = try c.decodeIfPresent(String.self, forKey: .translateTargetLang) ?? "zh-CN"
     }
 
     public static func load() -> BrowserSettings {

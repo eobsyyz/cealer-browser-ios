@@ -38,6 +38,10 @@ func classifyRuleGroup(host string) string {
 		return "GITHUB_FASTLY_STATIC"
 	case isGFEHost(h):
 		return "GOOGLE_GFE"
+	case isXVMediaCDNHost(h):
+		return "XV_MEDIA_CDN"
+	case isXVWebHost(h):
+		return "XV_WEB"
 	case h == "x.com" || strings.HasSuffix(h, ".x.com") ||
 		h == "twitter.com" || strings.HasSuffix(h, ".twitter.com") ||
 		h == "t.co" || strings.HasSuffix(h, ".t.co") ||
@@ -46,6 +50,27 @@ func classifyRuleGroup(host string) string {
 	default:
 		return "CUSTOM_OR_OTHER"
 	}
+}
+
+func isXVWebHost(h string) bool {
+	h = normalizeFallbackHost(h)
+	return h == "xvideos.com" || strings.HasSuffix(h, ".xvideos.com") ||
+		h == "xvideos.red" || strings.HasSuffix(h, ".xvideos.red") ||
+		h == "xnxx.com" || strings.HasSuffix(h, ".xnxx.com")
+}
+
+func isXVMediaCDNHost(h string) bool {
+	h = normalizeFallbackHost(h)
+	return h == "xvideos-cdn.com" || strings.HasSuffix(h, ".xvideos-cdn.com") ||
+		h == "xv-cdn.com" || strings.HasSuffix(h, ".xv-cdn.com") ||
+		h == "xnxx-cdn.com" || strings.HasSuffix(h, ".xnxx-cdn.com")
+}
+
+func isMediaCDNHost(h string) bool {
+	h = normalizeFallbackHost(h)
+	return isXVMediaCDNHost(h) ||
+		h == "googlevideo.com" || strings.HasSuffix(h, ".googlevideo.com") ||
+		h == "video.twimg.com"
 }
 
 // isGitHubRecordSplitHost reports whether host should prefer real SNI +
@@ -272,6 +297,33 @@ var fallbackPools = []ipFallbackPool{
 			"210.140.139.133",
 			"210.140.139.134",
 			"210.140.139.135",
+		},
+	},
+	{
+		match: isXVMediaCDNHost,
+		// Prioritize CDN77 Anycast / APAC edges alongside multi-region CDN nodes.
+		ips: []string{
+			"195.181.174.14",
+			"195.181.174.6",
+			"195.181.174.10",
+			"195.181.174.13",
+			"195.181.174.3",
+			"195.181.174.4",
+			"185.152.66.15",
+			"89.187.175.15",
+		},
+	},
+	{
+		match: isXVWebHost,
+		ips: []string{
+			"89.222.127.8",
+			"89.222.127.6",
+			"89.222.127.13",
+			"89.222.127.12",
+			"89.222.127.4",
+			"152.233.101.14",
+			"152.233.101.3",
+			"152.233.101.12",
 		},
 	},
 }

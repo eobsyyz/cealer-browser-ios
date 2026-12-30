@@ -9,11 +9,42 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xihale/snirect/internal/logger"
 )
+
+const mitmCopyBufSize = 256 * 1024
+
+var mitmCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, mitmCopyBufSize)
+		return &b
+	},
+}
+
+var mitmStreamReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, mitmCopyBufSize)
+	},
+}
+
+func getMITMStreamReader(r io.Reader) *bufio.Reader {
+	br := mitmStreamReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putMITMStreamReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	mitmStreamReaderPool.Put(br)
+}
 
 // writeMITMBadGateway writes a proper HTTP/1.1 502 Bad Gateway response over an
 // already-established local MITM TLS connection so WKWebView surfaces the real
@@ -73,25 +104,104 @@ func sanitizeMITMResponse(resp *http.Response) (altSvcRemoved bool, setCookieCou
 	return altSvcRemoved, setCookieCount
 }
 
+func responseHasNoBody(resp *http.Response) bool {
+	if resp == nil {
+		return true
+	}
+	if resp.Request != nil && resp.Request.Method == http.MethodHead {
+		return true
+	}
+	if (resp.StatusCode >= 100 && resp.StatusCode < 200) ||
+		resp.StatusCode == http.StatusNoContent ||
+		resp.StatusCode == http.StatusNotModified {
+		return true
+	}
+	return false
+}
+
 // writeHTTPResponsePreserveMulti writes an HTTP/1.1 response to w while
-// stripping Alt-Svc and preserving every Set-Cookie header line via Add.
+// stripping Alt-Svc/HSTS/HPKP, preserving every Set-Cookie header line via Add,
+// and streaming large bodies (such as video segments) via a pooled 256KB buffer.
 func writeHTTPResponsePreserveMulti(w io.Writer, resp *http.Response) error {
+	cleanHeader := make(http.Header, len(resp.Header))
+	copyHeaderPreserveMulti(cleanHeader, resp.Header)
 	clean := &http.Response{
 		Status:           resp.Status,
 		StatusCode:       resp.StatusCode,
 		Proto:            "HTTP/1.1",
 		ProtoMajor:       1,
 		ProtoMinor:       1,
-		Header:           make(http.Header),
-		Body:             resp.Body,
+		Header:           cleanHeader,
 		ContentLength:    resp.ContentLength,
 		TransferEncoding: resp.TransferEncoding,
 		Close:            resp.Close,
 		Uncompressed:     resp.Uncompressed,
 	}
-	copyHeaderPreserveMulti(clean.Header, resp.Header)
 	sanitizeMITMResponse(clean)
-	return clean.Write(w)
+
+	isChunked := len(resp.TransferEncoding) > 0 && strings.EqualFold(resp.TransferEncoding[0], "chunked")
+	if isChunked && cleanHeader.Get("Transfer-Encoding") == "" {
+		cleanHeader.Add("Transfer-Encoding", "chunked")
+	}
+	if !isChunked && resp.ContentLength >= 0 && cleanHeader.Get("Content-Length") == "" {
+		cleanHeader.Add("Content-Length", fmt.Sprintf("%d", resp.ContentLength))
+	}
+	if resp.Close && cleanHeader.Get("Connection") == "" {
+		cleanHeader.Add("Connection", "close")
+	}
+
+	statusText := resp.Status
+	if statusText == "" {
+		statusText = fmt.Sprintf("%d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
+
+	bw := bufio.NewWriterSize(w, 64*1024)
+	if _, err := fmt.Fprintf(bw, "HTTP/1.1 %s\r\n", statusText); err != nil {
+		return err
+	}
+	if err := cleanHeader.Write(bw); err != nil {
+		return err
+	}
+	if _, err := bw.WriteString("\r\n"); err != nil {
+		return err
+	}
+
+	if responseHasNoBody(resp) || resp.Body == nil {
+		return bw.Flush()
+	}
+	if err := bw.Flush(); err != nil {
+		return err
+	}
+
+	bp := mitmCopyBufPool.Get().(*[]byte)
+	defer mitmCopyBufPool.Put(bp)
+	buf := *bp
+
+	if isChunked {
+		cw := httputil.NewChunkedWriter(bw)
+		if _, err := io.CopyBuffer(cw, resp.Body, buf); err != nil {
+			_ = cw.Close()
+			return err
+		}
+		if err := cw.Close(); err != nil {
+			return err
+		}
+		if _, err := bw.WriteString("\r\n"); err != nil {
+			return err
+		}
+		return bw.Flush()
+	}
+
+	if resp.ContentLength >= 0 {
+		if resp.ContentLength == 0 {
+			return nil
+		}
+		_, err := io.CopyBuffer(w, io.LimitReader(resp.Body, resp.ContentLength), buf)
+		return err
+	}
+
+	_, err := io.CopyBuffer(w, resp.Body, buf)
+	return err
 }
 
 // newNoH2Transport creates an HTTP/1.1-only http.Transport reusing an already
@@ -155,8 +265,8 @@ func (s *ProxyServer) serveMITMHTTP1WithTrace(
 
 	cbr := s.getGitHubReader(idleClient)
 	defer s.putGitHubReader(cbr)
-	rbr := s.getGitHubReader(idleRemote)
-	defer s.putGitHubReader(rbr)
+	rbr := getMITMStreamReader(idleRemote)
+	defer putMITMStreamReader(rbr)
 
 	isGFE := isGFEHost(host)
 

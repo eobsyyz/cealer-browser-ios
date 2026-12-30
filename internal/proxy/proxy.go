@@ -1260,7 +1260,9 @@ func (s *ProxyServer) connectToRemoteVerified(ctx context.Context, host, port, c
 				clientIP, _, _ := net.SplitHostPort(clientAddr)
 				dnsCtx, dnsCancel := context.WithTimeout(dialCtx, raceDNSBudget)
 				if resolved, err := s.Resolver.Resolve(dnsCtx, host, net.ParseIP(clientIP)); err == nil && !isSinkholeIP(resolved) {
-					primaryIP = resolved
+					if ip := net.ParseIP(resolved); ip != nil && !ip.IsLoopback() {
+						primaryIP = resolved
+					}
 				}
 				dnsCancel()
 			}
@@ -1281,6 +1283,7 @@ func (s *ProxyServer) connectToRemoteVerified(ctx context.Context, host, port, c
 	if err != nil {
 		return nil, targetSNI, false, err
 	}
+	tuneOutboundTCPSocket(netConn, isMediaCDNHost(host))
 
 	// Handshake TLS. ALPN offer is coordinated by the caller: the upstream is
 	// offered only protocols the client supports, so its negotiated protocol
@@ -1347,6 +1350,7 @@ func (s *ProxyServer) directTunnelWithTrace(ctx context.Context, clientConn net.
 		clientConn.Close()
 		return
 	}
+	tuneOutboundTCPSocket(remoteConn, isMediaCDNHost(host))
 	if updateRaw != nil {
 		ip := remoteIPFromConn(remoteConn)
 		updateRaw(func(ev *RawConnectEvent) {
@@ -1364,13 +1368,30 @@ func (s *ProxyServer) directTunnelWithTrace(ctx context.Context, clientConn net.
 	s.tunnel(clientConn, wireRemote)
 }
 
+func tuneOutboundTCPSocket(c net.Conn, highThroughput bool) {
+	type tcpSetter interface {
+		SetNoDelay(bool) error
+		SetReadBuffer(int) error
+		SetWriteBuffer(int) error
+	}
+	tc, ok := c.(tcpSetter)
+	if !ok {
+		return
+	}
+	_ = tc.SetNoDelay(true)
+	if highThroughput {
+		_ = tc.SetReadBuffer(512 * 1024)
+		_ = tc.SetWriteBuffer(512 * 1024)
+	}
+}
+
 // tunnelIdle is how long a tunneled connection may sit with no bytes before
 // we tear it down. Absolute caps used to kill large GitHub/release downloads
 // that still had data flowing.
 const (
 	defaultHTTPIdleTimeout = 60 * time.Second
 	tunnelIdle             = 5 * time.Minute
-	defaultTunnelBufSize   = 65536
+	defaultTunnelBufSize   = 256 * 1024
 )
 
 func (s *ProxyServer) tunnelBufferSize() int {

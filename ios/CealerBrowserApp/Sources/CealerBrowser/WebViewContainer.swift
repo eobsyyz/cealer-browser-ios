@@ -16,11 +16,26 @@ struct WebViewContainer: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = ProxyDataStoreManager.shared.makeConfiguration(desktopMode: desktopMode)
+        config.userContentController.addScriptMessageHandler(
+            context.coordinator.translateHandler,
+            contentWorld: .page,
+            name: PageTranslator.handlerName
+        )
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: PageTranslator.bootstrapScriptSource,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true
+            )
+        )
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
+        webView.allowsLinkPreview = true
+        webView.scrollView.decelerationRate = .normal
+        webView.scrollView.keyboardDismissMode = .onDrag
         // Keep customUserAgent nil so iPadOS preserves real OS/WebKit version tokens
         // alongside applicationNameForUserAgent = "Version/18.0 Safari/605.1.15".
         webView.customUserAgent = nil
@@ -101,6 +116,7 @@ struct WebViewContainer: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let tabID: UUID
         weak var controller: AppController?
+        let translateHandler = WeakTranslateMessageHandler()
         var lastLoadedTrigger: Int = -1
         var lastRequestedURL: String = ""
         private var observations: [NSKeyValueObservation] = []
@@ -303,6 +319,17 @@ struct WebViewContainer: UIViewRepresentable {
                let reqURL = navigationAction.request.url,
                !isOAuthOrLoginPopupURL(reqURL)
             {
+                let curHost = (webView.url?.host ?? "").lowercased()
+                let nextHost = (reqURL.host ?? "").lowercased()
+                if navigationAction.navigationType != .linkActivated,
+                   !curHost.isEmpty,
+                   !nextHost.isEmpty,
+                   curHost != nextHost,
+                   !nextHost.hasSuffix("." + curHost)
+                {
+                    // Ignore script-triggered popunder ads (e.g. when tapping video play on XV).
+                    return nil
+                }
                 // Normal target=_blank links (e.g. Google Search results) load directly
                 // inside the same proxy-bound WKWebView to preserve seamless navigation.
                 lastRequestedURL = reqURL.absoluteString
@@ -412,6 +439,10 @@ struct WebViewContainer: UIViewRepresentable {
             if popupControllers[ObjectIdentifier(webView)] == nil {
                 Task { @MainActor in
                     self.controller?.recordVisit(url: url, title: title)
+                    self.controller?.updateTabState(id: self.tabID, isTranslated: false)
+                    if self.controller?.settings.autoTranslateEnabled == true {
+                        self.controller?.triggerTranslation(forTabID: self.tabID, isAuto: true, in: webView)
+                    }
                 }
             }
         }

@@ -15,6 +15,8 @@ struct BrowserTab: Identifiable, Equatable {
     var isLoading: Bool = false
     var progress: Double = 0
     var loadTrigger: Int = 0
+    var isTranslated: Bool = false
+    var isTranslating: Bool = false
 
     init(id: UUID = UUID(), urlString: String = BrowserTab.homeSpecialURL, title: String = "导航库") {
         self.id = id
@@ -25,6 +27,10 @@ struct BrowserTab: Identifiable, Equatable {
     var isHomeDirectory: Bool {
         urlString.isEmpty || urlString == Self.homeSpecialURL
     }
+}
+
+private struct WeakWebViewRef {
+    weak var webView: WKWebView?
 }
 
 struct WKWebViewErrorRecord: Codable, Equatable, Sendable {
@@ -84,6 +90,9 @@ final class AppController: ObservableObject {
 
     private var backgroundEnteredAt: Date?
     private weak var activeWebView: WKWebView?
+    private var webViews: [UUID: WeakWebViewRef] = [:]
+    private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
+    private let selectionHaptic = UISelectionFeedbackGenerator()
     private var didBootstrap = false
 
     enum SettingsTab: String, CaseIterable, Identifiable {
@@ -542,18 +551,30 @@ final class AppController: ObservableObject {
 
     // MARK: - Tabs & Navigation
 
+    func hapticLight() {
+        lightHaptic.impactOccurred()
+    }
+
+    func hapticSelection() {
+        selectionHaptic.selectionChanged()
+    }
+
     func registerWebView(_ webView: WKWebView, for tabID: UUID) {
+        webViews[tabID] = WeakWebViewRef(webView: webView)
         if tabID == activeTabID {
             activeWebView = webView
         }
     }
 
     func selectTab(_ id: UUID) {
+        hapticSelection()
         activeTabID = id
+        activeWebView = webViews[id]?.webView
         syncAddressBarToActiveTab()
     }
 
     func addTab(urlString: String = BrowserTab.homeSpecialURL) {
+        hapticLight()
         let normalized = urlString == BrowserTab.homeSpecialURL
             ? BrowserTab.homeSpecialURL
             : normalizeInputToURL(urlString)
@@ -561,11 +582,14 @@ final class AppController: ObservableObject {
         let newTab = BrowserTab(urlString: normalized, title: title)
         tabs.append(newTab)
         activeTabID = newTab.id
+        activeWebView = webViews[newTab.id]?.webView
         syncAddressBarToActiveTab()
     }
 
     func closeTab(_ id: UUID) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        hapticLight()
+        webViews.removeValue(forKey: id)
         tabs.remove(at: idx)
         if tabs.isEmpty {
             let fresh = BrowserTab()
@@ -575,6 +599,7 @@ final class AppController: ObservableObject {
             let newIndex = min(idx, tabs.count - 1)
             activeTabID = tabs[newIndex].id
         }
+        activeWebView = webViews[activeTabID]?.webView
         syncAddressBarToActiveTab()
     }
 
@@ -587,6 +612,8 @@ final class AppController: ObservableObject {
         if let idx = activeTabIndex {
             tabs[idx].urlString = target
             tabs[idx].loadTrigger += 1
+            tabs[idx].isTranslated = false
+            tabs[idx].isTranslating = false
             if target == BrowserTab.homeSpecialURL {
                 tabs[idx].title = "导航库"
                 tabs[idx].isLoading = false
@@ -597,23 +624,87 @@ final class AppController: ObservableObject {
     }
 
     func goHomeDirectory() {
+        hapticSelection()
         navigateActiveTab(to: BrowserTab.homeSpecialURL)
     }
 
     func goBack() {
+        hapticSelection()
         activeWebView?.goBack()
     }
 
     func goForward() {
+        hapticSelection()
         activeWebView?.goForward()
     }
 
     func reloadOrStop() {
         guard let idx = activeTabIndex, !tabs[idx].isHomeDirectory else { return }
+        hapticSelection()
         if tabs[idx].isLoading {
             activeWebView?.stopLoading()
         } else {
+            tabs[idx].isTranslated = false
+            tabs[idx].isTranslating = false
             activeWebView?.reload()
+        }
+    }
+
+    func toggleTranslationForActiveTab() {
+        guard let idx = activeTabIndex, !tabs[idx].isHomeDirectory else { return }
+        let tabID = tabs[idx].id
+        guard let wv = webViews[tabID]?.webView ?? activeWebView else { return }
+        hapticLight()
+
+        if tabs[idx].isTranslated {
+            tabs[idx].isTranslated = false
+            tabs[idx].isTranslating = false
+            Task {
+                _ = try? await wv.evaluateJavaScript("window.__cealerTranslator && window.__cealerTranslator.restoreOriginal()")
+            }
+            return
+        }
+
+        triggerTranslation(forTabID: tabID, isAuto: false, in: wv)
+    }
+
+    func triggerTranslation(forTabID tabID: UUID, isAuto: Bool, in webView: WKWebView? = nil) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }),
+              !tabs[idx].isHomeDirectory,
+              !tabs[idx].isTranslating,
+              let wv = webView ?? webViews[tabID]?.webView
+        else { return }
+
+        let targetLang = settings.translateTargetLang
+        tabs[idx].isTranslating = true
+
+        Task { @MainActor in
+            defer {
+                if let i = self.tabs.firstIndex(where: { $0.id == tabID }) {
+                    self.tabs[i].isTranslating = false
+                }
+            }
+            do {
+                let res = try await wv.callAsyncJavaScript(
+                    """
+                    if (!window.__cealerTranslator) {
+                        \(PageTranslator.bootstrapScriptSource)
+                    }
+                    return await window.__cealerTranslator.translatePage(targetLang, isAuto);
+                    """,
+                    arguments: ["targetLang": targetLang, "isAuto": isAuto],
+                    in: nil,
+                    contentWorld: .page
+                )
+                if let dict = res as? [String: Any],
+                   let translated = dict["translated"] as? Bool,
+                   let i = self.tabs.firstIndex(where: { $0.id == tabID })
+                {
+                    self.tabs[i].isTranslated = translated
+                }
+            } catch {
+                // Keep UI clean if page navigated mid-translation.
+            }
         }
     }
 
@@ -624,7 +715,8 @@ final class AppController: ObservableObject {
         canGoBack: Bool? = nil,
         canGoForward: Bool? = nil,
         isLoading: Bool? = nil,
-        progress: Double? = nil
+        progress: Double? = nil,
+        isTranslated: Bool? = nil
     ) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         if let urlString {
@@ -641,6 +733,7 @@ final class AppController: ObservableObject {
         if let canGoForward { tabs[idx].canGoForward = canGoForward }
         if let isLoading { tabs[idx].isLoading = isLoading }
         if let progress { tabs[idx].progress = progress }
+        if let isTranslated { tabs[idx].isTranslated = isTranslated }
     }
 
     func syncAddressBarToActiveTab() {
@@ -655,6 +748,7 @@ final class AppController: ObservableObject {
     func toggleBookmarkForActiveTab() {
         let tab = activeTab
         guard !tab.isHomeDirectory else { return }
+        hapticLight()
         if let idx = settings.bookmarks.firstIndex(where: { $0.url == tab.urlString }) {
             settings.bookmarks.remove(at: idx)
         } else {

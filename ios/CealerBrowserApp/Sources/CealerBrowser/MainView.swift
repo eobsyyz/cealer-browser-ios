@@ -10,19 +10,25 @@ struct MainView: View {
             VStack(spacing: 0) {
                 tabStripBar
                 browserToolbar
-                if controller.activeTab.isLoading {
-                    ProgressView(value: max(0.05, controller.activeTab.progress))
-                        .progressViewStyle(.linear)
-                        .tint(.accentColor)
-                        .frame(height: 2)
-                } else {
+                ZStack(alignment: .leading) {
                     Divider()
+                    GeometryReader { geo in
+                        Rectangle()
+                            .fill(Color.accentColor)
+                            .frame(width: max(0, geo.size.width * CGFloat(controller.activeTab.isLoading ? max(0.06, controller.activeTab.progress) : 1.0)))
+                            .opacity(controller.activeTab.isLoading ? 1 : 0)
+                            .animation(.easeOut(duration: 0.2), value: controller.activeTab.progress)
+                            .animation(.easeInOut(duration: 0.18), value: controller.activeTab.isLoading)
+                    }
                 }
+                .frame(height: 2)
 
                 if let proxyErr = controller.proxyError {
                     proxyErrorBanner(proxyErr)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 } else if controller.caTrustStatus.needsSystemSetup && !controller.settings.caBannerDismissed {
                     caHintBanner
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 contentArea
@@ -61,6 +67,7 @@ struct MainView: View {
         }
         .animation(.easeInOut(duration: 0.18), value: controller.isAppLocked)
         .animation(.easeInOut(duration: 0.15), value: controller.isPrivacyShieldActive)
+        .animation(.snappy(duration: 0.24), value: controller.proxyError != nil)
         .sheet(isPresented: $controller.isShowingSettings) {
             SettingsSheet(controller: controller, initialTab: controller.settingsInitialSection)
         }
@@ -87,59 +94,77 @@ struct MainView: View {
                 Image(systemName: "square.grid.2x2")
                     .font(.system(size: 14, weight: .medium))
                     .frame(width: 30, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(controller.activeTab.isHomeDirectory ? Color.accentColor : Color.secondary)
             .help("导航库")
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(controller.tabs) { tab in
-                        let isActive = tab.id == controller.activeTabID
-                        HStack(spacing: 6) {
-                            Image(systemName: tab.isHomeDirectory ? "sparkles" : "globe")
-                                .font(.system(size: 11))
-                                .foregroundStyle(isActive ? Color.accentColor : .secondary)
-                            Text(tab.title)
-                                .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                                .lineLimit(1)
-                                .frame(maxWidth: 160, alignment: .leading)
-                            if controller.tabs.count > 1 {
-                                Button {
-                                    controller.closeTab(tab.id)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                        .padding(2)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(controller.tabs) { tab in
+                            let isActive = tab.id == controller.activeTabID
+                            HStack(spacing: 6) {
+                                Image(systemName: tab.isHomeDirectory ? "sparkles" : (tab.isTranslated ? "character.bubble.fill" : "globe"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                Text(tab.title)
+                                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 160, alignment: .leading)
+                                if controller.tabs.count > 1 {
+                                    Button {
+                                        withAnimation(.snappy(duration: 0.24)) {
+                                            controller.closeTab(tab.id)
+                                        }
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                            .padding(4)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isActive ? Color(uiColor: .systemBackground) : Color(uiColor: .tertiarySystemFill))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(isActive ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+                            )
+                            .contentShape(Rectangle())
+                            .id(tab.id)
+                            .onTapGesture {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    controller.selectTab(tab.id)
+                                }
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isActive ? Color(uiColor: .systemBackground) : Color(uiColor: .tertiarySystemFill))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(isActive ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
-                        )
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            controller.selectTab(tab.id)
-                        }
+                    }
+                    .animation(.snappy(duration: 0.25), value: controller.tabs.map(\.id))
+                }
+                .onChange(of: controller.activeTabID) { _, newID in
+                    withAnimation(.snappy(duration: 0.25)) {
+                        proxy.scrollTo(newID, anchor: .center)
                     }
                 }
             }
 
             Button {
-                controller.addTab()
+                withAnimation(.snappy(duration: 0.24)) {
+                    controller.addTab()
+                }
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 14, weight: .semibold))
                     .frame(width: 30, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(.primary)
@@ -158,6 +183,7 @@ struct MainView: View {
                 } label: {
                     Image(systemName: "chevron.left")
                         .frame(width: 30, height: 32)
+                        .contentShape(Rectangle())
                 }
                 .disabled(!controller.activeTab.canGoBack || controller.activeTab.isHomeDirectory)
 
@@ -166,6 +192,7 @@ struct MainView: View {
                 } label: {
                     Image(systemName: "chevron.right")
                         .frame(width: 30, height: 32)
+                        .contentShape(Rectangle())
                 }
                 .disabled(!controller.activeTab.canGoForward || controller.activeTab.isHomeDirectory)
 
@@ -178,6 +205,7 @@ struct MainView: View {
                 } label: {
                     Image(systemName: controller.activeTab.isLoading ? "xmark" : "arrow.clockwise")
                         .frame(width: 30, height: 32)
+                        .contentShape(Rectangle())
                 }
             }
             .buttonStyle(.plain)
@@ -196,6 +224,7 @@ struct MainView: View {
                     .submitLabel(.go)
                     .focused($isAddressFocused)
                     .onSubmit {
+                        isAddressFocused = false
                         controller.navigateActiveTab(to: controller.addressBarText)
                     }
 
@@ -211,6 +240,35 @@ struct MainView: View {
 
                 if !controller.activeTab.isHomeDirectory {
                     Button {
+                        controller.toggleTranslationForActiveTab()
+                    } label: {
+                        if controller.activeTab.isTranslating {
+                            ProgressView()
+                                .scaleEffect(0.65)
+                                .frame(width: 22, height: 22)
+                        } else {
+                            HStack(spacing: 3) {
+                                Image(systemName: controller.activeTab.isTranslated ? "character.bubble.fill" : "character.bubble")
+                                    .font(.system(size: 13))
+                                if controller.activeTab.isTranslated {
+                                    Text("译")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                            }
+                            .padding(.horizontal, controller.activeTab.isTranslated ? 6 : 2)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule()
+                                    .fill(controller.activeTab.isTranslated ? Color.accentColor.opacity(0.16) : Color.clear)
+                            )
+                            .foregroundStyle(controller.activeTab.isTranslated ? Color.accentColor : Color.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.activeTab.isTranslating)
+                    .help(controller.activeTab.isTranslated ? "恢复网页原文" : "翻译当前网页")
+
+                    Button {
                         controller.toggleBookmarkForActiveTab()
                     } label: {
                         Image(systemName: controller.isBookmarked(controller.activeTab.urlString) ? "star.fill" : "star")
@@ -225,6 +283,11 @@ struct MainView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color(uiColor: .secondarySystemBackground))
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(isAddressFocused ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1.5)
+            )
+            .animation(.easeOut(duration: 0.15), value: isAddressFocused)
 
             if !controller.activeTab.isHomeDirectory,
                let shareURL = URL(string: controller.activeTab.urlString)

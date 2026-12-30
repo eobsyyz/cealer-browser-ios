@@ -214,6 +214,7 @@ func (s *ProxyServer) raceFallbackConnect(
 				errCh <- fmt.Errorf("dial failed to %s (sni=%q): %w", remoteAddr, att.sni, err)
 				return
 			}
+			tuneOutboundTCPSocket(netConn, isMediaCDNHost(host))
 
 			var wireConn net.Conn = netConn
 			if att.recordSplit {
@@ -262,6 +263,7 @@ func (s *ProxyServer) raceFallbackConnect(
 		}()
 	}
 
+	isMedia := isMediaCDNHost(host)
 	nextPrimary := 0
 	nextAlt := 0
 	inFlight := 0
@@ -289,6 +291,8 @@ func (s *ProxyServer) raceFallbackConnect(
 		maxPar := raceMaxParallel
 		if isGFE {
 			maxPar = 1
+		} else if isMedia {
+			maxPar = 6
 		}
 		for inFlight < maxPar {
 			if !startNext() {
@@ -300,7 +304,11 @@ func (s *ProxyServer) raceFallbackConnect(
 	// Start only #1 first (lowest-latency sticky IP for GFE, preferred/APAC for GitHub).
 	startNext()
 
-	hedgeTimer := time.NewTimer(raceInitialHedgeDelay)
+	hedgeDelay := raceInitialHedgeDelay
+	if isMedia && hedgeDelay > 120*time.Millisecond {
+		hedgeDelay = 120 * time.Millisecond
+	}
+	hedgeTimer := time.NewTimer(hedgeDelay)
 	defer hedgeTimer.Stop()
 	hedgeCh := hedgeTimer.C
 	if isGFE {
@@ -310,7 +318,11 @@ func (s *ProxyServer) raceFallbackConnect(
 	var altTimer *time.Timer
 	var altCh <-chan time.Time
 	if len(alt) > 0 {
-		altTimer = time.NewTimer(raceAltSNIDelay)
+		altDelay := raceAltSNIDelay
+		if isMedia && altDelay > 500*time.Millisecond {
+			altDelay = 500 * time.Millisecond
+		}
+		altTimer = time.NewTimer(altDelay)
 		defer altTimer.Stop()
 		altCh = altTimer.C
 	}
